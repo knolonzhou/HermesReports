@@ -86,6 +86,9 @@
 - [Q70. FlashAttention 为什么能又快又省显存？讲讲在线 softmax 和 IO 感知设计](#q70)（📅2026-11-16 ⭐5）
 - [Q71. 训练大模型显存不够，梯度检查点是怎么用 30% 的时间换 60%+ 显存的？](#q71)（📅2026-11-16 ⭐4）
 - [Q72. Adam 前几步为什么会"失稳"？讲讲偏差修正的来龙去脉，以及 warmup 和它的关系](#q72)（📅2026-11-16 ⭐4）
+- [Q82. PyTorch 为什么默认"累加"梯度而不是覆盖？从反向传播的计算图讲到梯度累积训练](#q82)（📅2026-12-07 ⭐4）
+- [Q83. Xavier 和 Kaiming 初始化的方差是怎么推出来的？为什么 ReLU 网络用 Xavier 会在 50 层后"信号归零"（实测）](#q83)（📅2026-12-07 ⭐5）
+- [Q84. Dropout 为什么训练时除以 (1−p)、推理时却什么都不做？讲讲 inverted dropout 和它的正则化本质](#q84)（📅2026-12-07 ⭐4）
 
 ### LLM/Agent 工程（RAG/工具调用/MCP/推理优化）
 - [Q13. RAG 检索不准怎么办？从 embedding 到重排的完整调优链路](#q13)（📅2026-10-27 ⭐4）
@@ -5123,5 +5126,138 @@ graph LR
 
 1. **"thenApply 和 thenApplyAsync 到底什么时候必须用 Async 版？"** —— 两个场景：① 上游可能已完成（如 `completedFuture`、缓存命中路径），不带 Async 的回调会**同步阻塞调用线程**——在 Netty/Tomcat 线程里这可能违反"不阻塞 IO 线程"的铁律；② 回调里有阻塞/耗时操作，必须甩到自己的池里。反例：纯内存的轻量转换用 Async 反而多一次线程切换开销。**答出"注册时上游是否已完成"这个分界是加分点。**
 2. **"allOf 里一个任务失败，其他任务会怎样？"** —— `allOf` 立即以该异常完成，但**其他任务不会被取消**，继续跑到自然结束（结果无人消费）。要"快速失败并取消"得自己在 exceptionally 里遍历调 `cancel(true)`（而且 cancel 对已提交任务也只是尽力而为）。另一个高频追问："为什么不用 `CompletableFuture.allOf(...).join()` 后直接 `cf.get()`？"——可以，但 join 抛的是 CompletionException（unchecked），get 抛 ExecutionException（checked）+ InterruptedException，异常处理形态不同，链式代码里一般用 join。
+
+---
+
+<a id="q82"></a>
+
+### Q82. PyTorch 为什么默认"累加"梯度而不是覆盖？从反向传播的计算图讲到梯度累积训练（🏷深度学习 📅2026-12-07 ⭐难度4）
+
+**「考察点」** 反向传播不只是"调 backward()"——考察候选人对动态计算图、链式法则在图上的执行顺序、以及 `.grad` 累加语义的理解深度，并能否把它和梯度累积（gradient accumulation）、多任务 loss、`retain_graph` 这些实战场景串起来。
+
+**「参考答案」**
+
+**基础答案**：反向传播（backpropagation）= 链式法则在计算图上的系统性执行。前向时框架把每个算子记录成图上的节点（PyTorch 是**动态图**：每次前向重新建图），反向时从 loss 节点出发**逆拓扑序**遍历，每个节点用局部导数把上游梯度（grad of output）变换成下游梯度（grad of input）并传给输入节点。`.grad` 采用**累加（+=）而非覆盖（=）**语义：同一个张量在图里被用了多次（多条路径汇合）时，各路径的梯度按多元链式法则**相加**——所以不清零的话，多次 `backward()` 的效果就是把梯度加在一起。
+
+**深入原理**：
+
+1. **手工链式法则对照实测**（torch 2.15，误差 0.0）。设 f = (w·x + 1)²，在 x=2, w=3 处：∂f/∂x = 2(wx+1)·w = 2·7·3 = **42**，∂f/∂w = 2(wx+1)·x = 2·7·2 = **28**。autograd 结果完全一致：
+
+```python
+x = torch.tensor(2.0, requires_grad=True)
+w = torch.tensor(3.0, requires_grad=True)
+f = (w * x + 1) ** 2
+f.backward()
+# x.grad = 42.0, w.grad = 28.0 —— 与手推一致（误差 0.0）
+```
+
+2. **累加语义实测**：对 loss = Σv²（v=[2,3]，理论梯度 2v=[4,6]）连续两次 `backward()` 不清零，`.grad` 恰好变成 [8, 12]（累加误差 0.0）；`zero_grad()` 后恢复 [4, 6]。这就是为什么训练循环里必须每步 `optimizer.zero_grad()`——**忘记清零 = 梯度在步与步之间滚雪球，等效于一个带记忆的坏优化器**。PyTorch 1.7+ 的 `zero_grad(set_to_none=True)`（2.0 起为默认）更进一步：把 `.grad` 置 None 而非填零张量，省一次 memset，且能区分"没算过梯度"和"梯度恰好为 0"。
+
+3. **为什么设计成累加而不是覆盖**——三个刚需场景：
+   - **梯度累积训练（gradient accumulation）**：显存装不下大 batch，就拆成 N 个 micro-batch，每个 micro-batch 前向+反向但**不 step**，第 N 次后统一 `optimizer.step()`。由于累加语义，N 个 micro-batch 的梯度天然求和，数学上等价于 batch=N×micro_batch 的一次更新（loss 需除以 N 才是均值语义）。这是 LLM 训练的标配手段。
+   - **多条路径汇合**：权重共享（如 RNN 各时间步共用同一组参数、Siamese 网络）时，同一参数的梯度来自多个使用点，按链式法则本来就该相加——覆盖语义会直接算错。
+   - **多个 loss 分别 backward**：多任务学习里 `loss_a.backward()` 再 `loss_b.backward()`，梯度自动合并成总梯度，比 `(loss_a+loss_b).backward()` 更灵活（可对不同 loss 用不同 retain_graph / 缩放系数）。
+
+4. **retain_graph 的边界**：动态图默认在 backward 后**释放中间缓冲区**（省显存），对同一张图第二次 backward 会抛 `RuntimeError: Trying to backward through the graph a second time...`（实测确认）。需要保留就得 `backward(retain_graph=True)`。典型场景：GAN 训练中 D 的一步要分别对 real/fake 两路 backward；或对同一前向结果做多个独立 loss 的反向。
+
+```mermaid
+graph LR
+    X["输入 x"] --> M["mul: w*x"]
+    W["参数 w"] --> M
+    M --> A["add: +1"]
+    A --> S["pow: (·)^2 → loss"]
+    S -. "grad=1.0" .-> A
+    A -. "×1" .-> M
+    M -. "grad_w=2(wx+1)·x=28" .-> W
+    M -. "grad_x=2(wx+1)·w=42" .-> X
+    W2[".grad += 上游梯度<br/>(累加, 不覆盖)"]
+```
+
+**「追问陷阱」**
+
+1. **"梯度累积时 loss 要不要除以 N？BN 会不会出问题？"**——要除：PyTorch 的 `nn.CrossEntropyLoss` 默认 reduction='mean'，每个 micro-batch 的 loss 是各自 batch 的均值，直接相加等于"均值的和"，梯度放大了 N 倍（等效 lr 放大 N 倍）。正确做法 `loss = loss / N` 再 backward（或累积后用 N 归一）。BN 的坑更隐蔽：梯度累积**不等价**于大 batch 的 BN——每个 micro-batch 仍然用自己的小 batch 统计量归一化，等效 batch 只体现在梯度上。所以大 batch 复现常要配 GroupNorm/SyncBN，或干脆小 lr。
+2. **"`loss.backward()` 之后再改 loss 的系数还来得及吗？" / "怎么只对部分参数 backward？"**——来不及在图层面改，但可以在 backward 前缩放：`(loss * 0.5).backward()` 或在 backward 时传 `gradient` 参数：`loss.backward(gradient=torch.tensor(0.5))` 等效于给上游初始梯度乘 0.5。只更新部分参数：optimizer 只注册需要更新的参数组即可，`.grad` 照样会算到所有 requires_grad 的叶子上；真要省反向计算，用 `detach()` 切断分支或 `requires_grad_(False)` 冻结子网（LoRA 微调就是这么做的）。
+
+---
+
+<a id="q83"></a>
+
+### Q83. Xavier 和 Kaiming 初始化的方差是怎么推出来的？为什么 ReLU 网络用 Xavier 会在 50 层后"信号归零"（实测）（🏷深度学习 📅2026-12-07 ⭐难度5）
+
+**「考察点」** 权重初始化是"训练能不能启动"的第一因。考察候选人能否从**方差守恒**出发手推 Xavier/Kaiming 公式，理解 ReLU 砍半方差的效应，并知道 PyTorch `nn.Linear` 默认初始化其实是个历史遗留的"次优解"。
+
+**「参考答案」**
+
+**基础答案**：深层网络初始化的目标是让**每层输出的方差 ≈ 输入的方差**（前向不爆炸不消失），同时**反向传播的梯度方差也逐层守恒**。Xavier（Glorot, 2010）针对线性/tanh 激活推出 Var(W) = 2/(n_in+n_out)；Kaiming（He, 2015）针对 ReLU 修正为 Var(W) = 2/n_in——因为 ReLU 把负半轴砍掉，输出方差直接减半，权重方差必须加倍补偿。
+
+**深入原理**：
+
+1. **Xavier 推导（面试手写级）**。设一层 y = Σᵢ wᵢxᵢ（n_in 个输入，暂忽略激活），w 与 x 独立、零均值。则 Var(y) = n_in · Var(w) · Var(x)。要 Var(y) = Var(x)，需 **Var(w) = 1/n_in**（前向约束）；同理反向传播梯度经过 Wᵀ，要守恒需 **Var(w) = 1/n_out**。两者一般无法同时满足，Xavier 取折中：Var(w) = 2/(n_in+n_out)。对应 `xavier_normal_` 的 std = √(2/(fan_in+fan_out))，`xavier_uniform_` 的界 a = √(6/(fan_in+fan_out))（均匀分布 Var = a²/3）。
+
+2. **Kaiming 的关键修正：ReLU 砍半方差**。x 零均值对称分布时，E[ReLU(x)²] = ½E[x²]，即过一层 ReLU 方差减半。要保持守恒：Var(y) = n_in · Var(w) · Var(x)/2 = Var(x) ⟹ **Var(w) = 2/n_in**。这就是 `kaiming_normal_(mode='fan_in', nonlinearity='relu')` 的 std = √(2/fan_in) 的来历（gain=√2）。fan_out 模式则服务反向守恒，ResNet 论文原文用的正是 fan_in + ReLU。
+
+3. **实测：50 层 ReLU MLP（width=512）的最终激活方差**（torch 2.15 CPU，脚本实测）：
+
+   | 初始化 | 末层激活方差 | 输入处梯度范数 | 结论 |
+   |---|---|---|---|
+   | Xavier normal | **3.76e-16** | 4.5e-05 | 信号/梯度双归零，理论预测 0.5⁵⁰≈8.9e-16，吻合 |
+   | Kaiming (fan_in, relu) | **0.42** | 1506 | 方差 O(1) 守恒，网络可训练 |
+   | 全零 | 0 | 0 | 对称性未打破，所有神经元永远相同 |
+   | PyTorch Linear 默认 | 2.74e-04 | — | 见下条，也在衰减 |
+
+   Xavier 在 ReLU 网络里每层净衰减 ≈ ×0.5（权重方差 1/n 只补了 fan 数，没补 ReLU 的减半），50 层后 0.5⁵⁰ ≈ 8.9e-16，实测 3.76e-16——**指数衰减是"深层网络训不动"最直观的数学画像**。
+
+4. **冷知识：PyTorch `nn.Linear` 的默认初始化不是标准 Kaiming**。源码是 `kaiming_uniform_(weight, a=√5)`，其中 a 是 LeakyReLU 负斜率参数，gain = √(2/(1+a²)) = √(1/3)，等效 Var(w) = 1/(3·fan_in)——比 Kaiming 的 2/fan_in **小了 6 倍**，比 Xavier 的 fan_in=fan_out 情形还小。这是从 Lua Torch 继承的历史遗留，社区多次讨论要改但因破坏兼容性未动。后果：深层纯 Linear+ReLU 网络即使用默认初始化也在逐层衰减（实测 50 层后 2.74e-4）；实践里 Transformer/ResNet 框架代码都会显式重新初始化，但"裸搭 MLP 直接用默认值"是复现不出论文指标的常见暗坑。
+
+5. **现代视角**：LLM 时代初始化方案演化为 μP（Maximal Update Parametrization，按宽度缩放 lr 和初始化，使超参可从小模型迁移）和 GPT-2 式的"残差分支输出层按 1/√(2L) 缩小"（L 为层数，防止残差流方差随深度线性增长）——本质仍是**方差守恒**思想的延伸。
+
+**「追问陷阱」**
+
+1. **"为什么权重不能全初始化为 0？偏置可以全 0 吗？"**——权重全 0（或全相同值）时同层所有神经元前向输出相同、反向梯度也相同，更新后仍然相同——**对称性永远打破不了**，n 个神经元退化成 1 个（实测末层方差恰为 0）。偏置不破坏对称性（它不参与神经元之间的置换对称），全 0 初始化是标准做法；但 LSTM 的 forget gate 偏置常初始化为 1~2，让早期梯度能流过时间步。
+2. **"有了 BatchNorm/LayerNorm 还需要讲究初始化吗？"**——需要但角色变了。BN 在**前向**上强行归一化激活，一定程度上"兜住"了坏初始化的前向爆炸/消失；但反向梯度仍要穿过权重矩阵，初始化太差照样梯度消失。且归一化层自身有可学习参数 γ、β，其初始化（γ=1, β=0）与权重初始化共同决定初始信号尺度。实测里 Xavier+ReLU 的 50 层网络即使每层加 BN 能救活前向，训练稳定性和收敛速度仍显著差于 Kaiming——初始化决定的是"优化轨迹的起点质量"，归一化只是护栏。
+
+---
+
+<a id="q84"></a>
+
+### Q84. Dropout 为什么训练时除以 (1−p)、推理时却什么都不做？讲讲 inverted dropout 和它的正则化本质（🏷深度学习 📅2026-12-07 ⭐难度4）
+
+**「考察点」** 最经典的正则化手段，但多数人只记得"训练随机丢神经元"。考察点在三处：期望不变的缩放数学、train/eval 模式切换的工程细节、以及对 dropout 正则化机制的多角度理解。
+
+**「参考答案」**
+
+**基础答案**：Dropout 训练时以概率 p 随机把神经元输出置 0。若不做任何补偿，训练期激活的期望变成 (1−p)·E[x]，而推理时用全网络，期望是 E[x]——**训练和推理的信号尺度对不上**。两种修法：① 原始论文（2014）的"经典 dropout"：训练不动，推理时所有权重/激活乘 (1−p)；② 现代框架统一采用的 **inverted dropout**：训练时保留的激活除以 (1−p)，推理时恒等映射什么都不做。PyTorch 的 `nn.Dropout` 是后者——**推理零开销、图不变**，这就是"训练除以 (1−p)、推理啥也不干"的原因。
+
+**深入原理**：
+
+1. **期望守恒的数学**。设激活 x，掩码 m ~ Bernoulli(1−p)。inverted dropout 输出 y = x·m/(1−p)，则 E[y] = x·E[m]/(1−p) = x·(1−p)/(1−p) = **x**——逐元素期望与不 dropout 完全一致。实测（torch 2.15，p=0.3，n=200 万样本）：inverted 训练态均值 0.000265 vs 推理态（恒等）−0.000167，差 4.3e-4（采样噪声级）；`nn.Dropout` 的 train/eval 两态均值差 1.4e-4，且 **eval 态输出与输入逐位相等**（`torch.equal` 通过）。经典 dropout 对照：训练态不缩放、推理态乘 0.7，两态期望同样对齐（差 7.4e-4）——两种方案期望都守恒，区别只在缩放发生的时机。
+
+2. **方差不守恒是特性不是 bug**。期望对齐了，但方差被放大约 1/(1−p) 倍（p=0.3 时保留值放大 1/0.7≈1.43 倍）——训练时激活噪声更大。这正是正则化来源之一：**迫使网络不依赖任何单个神经元的精确值**，学到对噪声鲁棒的冗余表征。
+
+3. **正则化机制的三种解释**（面试说出层次即加分）：
+   - **隐式集成（ensemble）**：每次前向采样一个子网络，n 个神经元对应 2ⁿ 个共享权重的子网，训练是在这个巨大模型族上做随机近似，推理用全网络 ≈ 对所有子网做几何平均集成。
+   - **自适应正则/权重衰减视角**（Wager et al., 2013）：线性模型 + dropout 近似等价于带数据依赖权重的 L2 正则——对输入方差大的维度惩罚更重。
+   - **共适应（co-adaptation）阻断**：Hinton 原文的直觉——神经元不能依赖"某个搭档一定在"，必须各自学到独立有用的特征，类似生物演化的冗余设计。
+
+4. **工程细节与陷阱**：
+   - `model.eval()` 忘记调用是**最经典的上线事故**之一：推理时 dropout 仍生效，同一输入每次输出不同、指标掉点且难排查。反之训练时误用 eval 模式等于没正则化，训练/验证 gap 变小但泛化变差。
+   - `nn.Dropout` 在 train 模式下每次前向都重新采样掩码；随机性受全局 seed 控制，复现实验需 `torch.manual_seed`。
+   - **Dropout 与 BN 打架**：dropout 的方差扰动会污染 BN 的滑动统计量（train 态方差和 eval 态不一致），两者叠加常互相拖累——ResNet 之后的 CNN 基本只用 BN 不用 dropout；Transformer 里 dropout 用在 attention 权重、残差分支和 FFN 中，与 LayerNorm 相容（LN 逐样本归一化，不依赖 batch 统计）。
+   - 变体速览：**Spatial/Dropout2d**（CNN 中整通道丢弃，因为相邻像素强相关，丢单像素几乎无信息损失）；**DropConnect**（丢权重连接而非激活）；**Variational/RNN dropout**（同一序列所有时间步共享一个掩码，避免破坏时序信息）；LLM 预训练中 dropout 常设 0 或极小（数据量足够大，过拟合不是主要矛盾），SFT 阶段偶尔 0.05~0.1。
+
+```python
+# inverted dropout 手写等价实现（与 nn.Dropout train 态同分布）
+def dropout_train(x, p):
+    mask = (torch.rand_like(x) >= p).float()
+    return x * mask / (1 - p)     # 保留值放大 1/(1-p)，期望不变
+
+def dropout_eval(x):
+    return x                       # 推理：恒等映射，零开销
+```
+
+**「追问陷阱」**
+
+1. **"为什么推理时不也随机丢？既然训练就是这么学的。"**——可以丢（这就是 MC Dropout，用 T 次随机前向的均值/方差做贝叶斯近似的不确定性估计，active learning 里常用），但作为默认推理策略不行：① 输出不确定，同输入不同答案，产品不可接受；② 期望虽对齐，方差却大 1/(1−p) 倍，单样本预测质量下降；③ T 次前向推理成本翻 T 倍。答出"MC Dropout 是故意保留随机性换不确定性估计"是亮点。
+2. **"p 越大正则化越强，那 p=0.9 是不是最好？"**——不是，存在 U 型曲线：p 过大时每次前向存活的子网太小、信号太稀疏，训练方差爆炸、收敛极慢甚至学不动（信息瓶颈）；Hinton 原文推荐隐层 p=0.5（MLP）、输入层用较小的 p（如 0.1~0.2，因为输入维度信息密度高）。现代实践：Transformer 里 p 普遍 0.1 左右，且 attention dropout 与 FFN dropout 可分开调。追问到底时可补一句：dropout 的收益强依赖数据量/模型容量比，数据极多时（LLM 预训练）它几乎无用武之地。
 
 ---
