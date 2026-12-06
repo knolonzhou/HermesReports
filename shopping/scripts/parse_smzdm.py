@@ -58,6 +58,58 @@ def extract_capacity(text):
     return uniq[0], len(uniq) > 1
 
 
+NEW_ANCHOR_RE = re.compile(r'\[([^\]]{6,200})\]\((?:https?:)?//www\.smzdm\.com/p/(\d+)/\)')
+NEW_PRICE_RE = re.compile(r'¥\s*([0-9][0-9,\.]*)')
+NEW_DATE_RE = re.compile(r'(\d{2}-\d{2})(?![\d-])')
+NEW_TIME_RE = re.compile(r'(?<![\d:])(\d{2}:\d{2})(?!\d)')
+
+
+def parse_file_v2(txt, mtime, query):
+    """Parse the 2026-12 search page format: deal blocks anchored by
+    [title](http://www.smzdm.com/p/ID/) followed by ¥price and [mall](mall_url) date."""
+    anchors = [a for a in NEW_ANCHOR_RE.finditer(txt)]
+    deals = []
+    for idx, a in enumerate(anchors):
+        start = a.start()
+        end = anchors[idx + 1].start() if idx + 1 < len(anchors) else min(len(txt), start + 2000)
+        chunk = txt[start:end]
+        title, pid = a.group(1).strip(), a.group(2)
+        if title.startswith('评论数') or title.startswith('!['):
+            continue
+        pm = NEW_PRICE_RE.search(chunk[:600])
+        if not pm:
+            continue
+        try:
+            price = float(pm.group(1).replace(',', ''))
+        except ValueError:
+            continue
+        if price <= 0 or price > 100000:
+            continue
+        expired = '过期' in chunk[:250]
+        dm = NEW_DATE_RE.search(chunk[:900])
+        if dm:
+            date = dm.group(1)
+        elif NEW_TIME_RE.search(chunk[:900]):
+            date = mtime  # posted today at scrape time
+        else:
+            date = None
+        platform = find_platform(chunk)
+        tm = TAG_RE.search(chunk[:500])
+        cap, ambiguous = extract_capacity(title + ' ' + chunk[:800])
+        desc = ''
+        dsm = re.search(r'([^()\[\]]{15,200}(?:售价|实付|到手价|低至|原价)[^()\[\]]{0,120})', chunk[:1400])
+        if dsm:
+            desc = dsm.group(1).strip()
+        deals.append({
+            'id': pid, 'title': title, 'url': f'https://www.smzdm.com/p/{pid}/', 'price': price,
+            'need_coupon': '需用券' in chunk[:400], 'expired': expired,
+            'platform': platform, 'date': date, 'tag': tm.group(1) if tm else None,
+            'desc': desc[:200], 'query': query,
+            'capacity_gb': cap, 'cap_ambiguous': ambiguous,
+        })
+    return deals
+
+
 def parse_file(path):
     txt = open(path, encoding='utf-8').read()
     mtime = time.strftime('%m-%d', time.localtime(os.path.getmtime(path)))
@@ -65,6 +117,8 @@ def parse_file(path):
     query = qm.group(1).strip() if qm else os.path.basename(path)
     anchors = list(ANCHOR_RE.finditer(txt))
     deals = []
+    if not anchors:
+        return parse_file_v2(txt, mtime, query)
     for idx, a in enumerate(anchors):
         start = a.start()
         end = anchors[idx + 1].start() if idx + 1 < len(anchors) else min(len(txt), start + 2500)
