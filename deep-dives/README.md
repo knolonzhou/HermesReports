@@ -8,6 +8,7 @@
 | [2026-11-02](2026-11-02-llm-inference-optimization.md) | LLM 推理优化全景 2026：从 PagedAttention 到 PD 分离，把你的 GPU 榨干 | PagedAttention · 连续批处理 · Chunked Prefill · RadixAttention · PD 分离 · Mooncake · DistServe · llm-d 1.0 · 投机解码 · vLLM 0.32 · SGLang 0.5.22 · DeepInfer |
 | [2026-11-09](2026-11-09-agent-memory-architecture.md) | Agent 记忆架构全景 2026：让你的 AI 不再每天失忆 | MemGPT/Letta 记忆块 · Mem0 提取管线 · Zep/Graphiti 双时间轴图谱 · sleep-time compute · context rot · memory tool · HaluMem · 记忆标准化 OTel 时刻 |
 | [2026-11-16](2026-11-16-rag-engineering-practice.md) | RAG 工程实践全景 2026：从"检索不到"到"检索得准"，把知识库问答做上生产 | Contextual Retrieval · BM25+向量混合检索 · RRF · Rerank · ColBERT/MaxSim · pgvector HNSW 调参 · PRISM/pg_vectorsearch · RaBitQ · RAGAS 评测 · Cited but Unused |
+| [2026-12-07](2026-12-07-virtual-threads-in-action.md) | 虚拟线程实战 2026：从 Netflix 的生产死锁，到 JDK 25 的一行配置改变一切 | Virtual Threads · JEP 444/491/505/506/543 · Pinning · Carrier Thread · ScopedValue · 结构化并发 · Semaphore 限流 · @ConcurrencyLimit · Spring Boot 4 · JDK 25 LTS · JDK 28 |
 
 ---
 
