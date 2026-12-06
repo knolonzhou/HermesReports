@@ -34,7 +34,7 @@
 
 **关键数字给参照系**：Hy4 声称解出的答案里 9.5% 是错的——听着不少，但对比 Kimi K3.1 Pro 的 14.6% 和 GPT-5.6 Sol 的 19.1%，它是三者中最靠谱的；且在没解出来的尝试里，95.7% 的情况它会**明确说"证明不完整"**而不是硬编一个假证明。闭源的 GPT-6.1 Sol 单次尝试通过率仍然遥遥领先（每次运行成本仅 $1.55），说明开源和顶尖闭源还有差距，但差距第一次变得"可测量、可验算"。
 
-**💡 所以呢**：如果你在做需要模型"诚实报告失败"的系统（比如自动交易信号、代码审查 agent），Hy4 的"95.7% 失败时明说"是一个值得对标的设计目标。全部资料在 [官方研究页](https://hy.tencent.ai/research/hymath?langVersion=en) 和 [GitHub 结果仓库](https://github.com/Tencent-Hunyuan/Hyra-results/tree/main/AI4Science/Results%20of%20benchmark%20HYM140)。
+**💡 所以呢**：如果你在做需要模型"诚实报告失败"的系统（比如自动交易信号、代码审查 agent），Hy4 的"95.7% 失败时明说"是一个值得对标的设计目标。全部资料在 [官方研究页](https://hy.tencent.com/research/hymath?langVersion=en) 和 [GitHub 结果仓库](https://github.com/Tencent-Hunyuan/Hyra-results/tree/main/AI4Science/Results%20of%20benchmark%20HYM140)。
 
 ### 📰 LLM 要闻简报
 
