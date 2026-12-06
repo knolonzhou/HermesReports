@@ -4,6 +4,7 @@
 
 | 日期 | 论文 | Venue / 来源 | 关键词 |
 |---|---|---|---|
+| 2026-12-07 | [DR Tulu 2: Scaling Simulated Environments for Deep Research Agents](2026-12-07-dr-tulu2-simulated-envs-deep-research.md) | Ai2 技术报告 · HF Daily Papers 12-04 热榜 · 开源项目+论文对照（allenai/dr-tulu2）· Ai2+华盛顿大学+滑铁卢+CMU | Deep Research 智能体、DR-Anything 环境合成、难负例挖掘、BM25 韧性训练、零 sim-to-real gap、4B 打平 397B |
 | 2026-10-23 | [Cache Engineering for Agents (AKV)](2026-10-23-cache-engineering-for-agents-akv.md) | arXiv 2610.28577 · HF Daily Papers 榜首 · 清华 NICS-EFC | KV cache、Agent 推理系统、SGLang |
 | 2026-10-24 | [PaSa: An LLM Agent for Comprehensive Academic Paper Search](2026-10-24-pasa-paper-search-agent.md) | ACL 2025 Main · 开源项目+论文对照（bytedance/pasa） | 学术搜索 Agent、RL/PPO、Deep Research |
 | 2026-10-25 | [G-Memory: Tracing Hierarchical Memory for Multi-Agent Systems](2026-10-25-gmemory-hierarchical-mas-memory.md) | NeurIPS 2025 Spotlight · 开源项目+论文对照（bingreeky/GMemory） | 多智能体记忆、三层图、自进化 MAS |
