@@ -30,14 +30,14 @@
 ![Nature 报道配图：庞加莱猜想被 AI 推翻](assets/2026-12-08/nature.jpg)
 *图：Nature 对 OpenAI 宣布证伪光滑 4 维庞加莱猜想的报道配图。出处：[Nature](https://www.nature.com/articles/d41586-026-03994-0)。*
 
-- 来源：[Nature 报道](https://www.nature.com/articles/d41586-026-03994-0) · [Kim Morrison 博客（HN 106 分热帖）](https://kim-em.github.io/blog/2026-12-5-the-smooth-4d-poincar-conjecture-is-apparently-false/) · [Vitalik: What AI math is like（HN 171 分）](https://vitalik.eth.limo/general/2026/12/07/what_ai_math_is_like_a_look_into_the_sub-n-log-n_multiplication_algorithm.html) · [The Neuron 汇总](https://www.theneuron.ai/digest/everything-that-happened-in-ai-today-december-7-2026/)
+- 来源：[Nature 报道](https://www.nature.com/articles/d41586-026-03994-0) · [Kim Morrison 博客（HN 106 分热帖）](https://kim-em.github.io/blog/2026-12-5-the-smooth-4d-poincar-conjecture-is-apparently-false/) · [Vitalik: What AI math is like（HN 171 分）](https://vitalik.eth.limo/general/2026/12/07/what_ai_math_is_like_a_look_into_the_sub-n-log-n_multiplication_algorithm.html)
 
 ### 📰 LLM 要闻简报
 
-- **Anthropic 与 OpenAI 罕见发联合声明：AI 测试暴露了现行密码学的数学弱点**。两家称在评估未发布的前沿模型时，各自独立发现了一些互联网现行加密算法的弱点；双方将在 2027 上半年完成向 NIST 后量子标准（专门为抵抗量子计算机攻击设计的新一代加密算法）的迁移，并强调 NIST 标准本身不受影响。发现方法受限披露、与美国政府协调过。这是"AI 加速密码分析"从传闻变成两大实验室联合背书的第一次。[联合声明（Simon Willison 转引）](https://simonwillison.net/2026/Dec/5/joint-statement-from-openai-and-anthropic/) · 相关：[NSA 正考虑限制 AI 驱动的密码学工作（Reuters，HN 430 分）](https://www.reuters.com/world/us-nsa-weighing-restrictions-ai-powered-cryptography-work-2026-12-06/)
+- **Anthropic 与 OpenAI 罕见发联合声明：AI 测试暴露了现行密码学的数学弱点**。两家称在评估未发布的前沿模型时，各自独立发现了一些互联网现行加密算法的弱点；双方将在 2027 上半年完成向 NIST 后量子标准（专门为抵抗量子计算机攻击设计的新一代加密算法）的迁移，并强调 NIST 标准本身不受影响。发现方法受限披露、与美国政府协调过。这是"AI 加速密码分析"从传闻变成两大实验室联合背书的第一次。[联合声明（Simon Willison 转引）](https://simonwillison.net/2026/Dec/5/joint-statement-from-openai-and-anthropic/) · 相关：[NSA 正考虑限制 AI 驱动的密码学工作（Reuters 稿，HN 430 分）](https://www.thehindu.com/sci-tech/technology/us-nsa-weighing-restrictions-on-ai-powered-cryptography-work/article71785659.ece)
 - **Mistral 发布 Crashtral：预测汽车碰撞变形的物理基础模型**。在 4 万次工业级有限元碰撞仿真、8 款车型数据上训练，几秒内算出正面碰撞中车身结构如何变形——传统有限元仿真一次要数小时。已上 Mistral Cloud 企业预览，2027 年 1 月在 Hugging Face 开源权重。LLM 厂商把"物理世界仿真"当成新赛道。[Arrow AI 汇总](https://arrow-ai.us/blog/ai-news-december-2026)
 - **MiniMax M4 发布（12-03）**：2.74T 总参数 MoE（混合专家，每次推理只激活一小部分参数省算力）、66B 激活、1M 上下文；技术报告已上 GitHub，权重"数周内"放出。上周 GitHub 新星榜第 9。[GitHub](https://github.com/MiniMax-AI/MiniMax-M4) · [发布页](https://www.minimax.io/blog/m4)
-- **DeepMind 开源 Formal Papers：2.8 万篇数学论文翻译成 Lean 4 机器可验证证明**（多数由 Gemini 4 完成，约 24 万个 Lean 文件、40 个仓库，全部通过内核检查），并标记出 1109 篇可能存在数学错误或翻译偏差的论文待人工复核。注意：Lean 只能验证"证明本身自洽"，不能验证"AI 翻译对了原文的命题"。[GitHub](https://github.com/google-deepmind/formal-papers) · [The Neuron](https://www.theneuron.ai/digest/everything-that-happened-in-ai-today-december-7-2026/)
+- **DeepMind 开源 Formal Papers：2.8 万篇数学论文翻译成 Lean 4 机器可验证证明**（多数由 Gemini 4 完成，约 24 万个 Lean 文件、42 个仓库，全部通过内核检查），并标记出 1109 篇可能存在数学错误或翻译偏差的论文待人工复核。注意：Lean 只能验证"证明本身自洽"，不能验证"AI 翻译对了原文的命题"。[GitHub](https://github.com/google-deepmind/formal-papers) · [Emergent 梳理](https://emergent.sh/news/deepmind-formal-papers-27-939-lean-proofs)
 - **OpenAI 的自定义 GPTs 将于 12 月 11 日全面下线**，开发者须迁移到插件体系：系统提示词（作为 skills）和文件可保留，但模型选择和自定义 actions 要手工重建。[AI Briefing](https://aibriefing.dev/story/20a0a0a5a7ea)
 
 ---
@@ -69,7 +69,7 @@ flowchart LR
 
 **变了之后谁受影响**：一个 7 人团队 5 个月完成迁移（传统估计要数年、几十人），期间还顺带建了代码评审系统 Antique、代码搜索和权限系统。更有意思的细节：Claude 自己重写了迁移管道的核心部分——内存省 20 倍、快 4 倍，工程师的主要工作变成"对 Claude 说不"（拒绝违反约束或过度设计）。Anthropic 明确说 Scion **不适合**替代通用场景的 Git，只适合"数万工程师或 agent 蜂群狂写代码"的超大 monorepo，并警告其他 AI 重度编码的公司会撞上同一堵墙。Google 的 Piper、Meta 的 Sapling 是先例，但 Scion 是第一个"客户几乎全是 agent、假定永远在线"的版本控制系统——这可能预示整个 DevOps 工具链的重构方向。
 
-- 来源：[Anthropic 工程博客原文](https://www.anthropic.com/engineering/redesigning-source-control) · [Business Insider 报道](https://www.businessinsider.com/anthropic-claude-ai-coding-git-scion-2026-12) · [mlq.ai 数字梳理](https://mlq.ai/news/anthropic-replaced-git-after-claude-pushed-daily-merges-past-30000)
+- 来源：[Anthropic 工程博客原文](https://www.anthropic.com/engineering/redesigning-source-control) · [Business Insider 报道](https://www.businessinsider.com/anthropic-claude-ai-coding-git-scion-2026-12)
 
 ### 📰 Agent 要闻简报
 
