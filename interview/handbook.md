@@ -32,6 +32,9 @@
 - [Q76. 一个 Java 对象在堆里到底占多少字节？对象头、字段重排和压缩指针（JOL 实测）](#q76)（📅2026-11-18 ⭐4）
 - [Q77. 字符串常量池和 intern() 到底怎么工作？为什么 "ja"+"va" 拼接后 intern 的结果和 "hello" 不一样？](#q77)（📅2026-11-18 ⭐4）
 - [Q78. 线程栈里到底存了什么？-Xss 设多大合适，为什么递归深度实测和"帧大小"对不上？](#q78)（📅2026-11-18 ⭐3）
+- [Q88. 什么是安全点（Safepoint）？为什么一个 for(int i) 循环能让全 JVM 卡住几百毫秒？（TTSP / strip mining 实测）](#q88)（📅2026-12-09 ⭐5）
+- [Q89. DirectByteBuffer 的堆外内存到底靠什么释放？为什么堆监控正常、容器却被 OOMKilled？（Cleaner / MaxDirectMemorySize 实测）](#q89)（📅2026-12-09 ⭐4）
+- [Q90. Lambda 表达式是匿名内部类的语法糖吗？invokedynamic 与 LambdaMetafactory 完整链路（实测）](#q90)（📅2026-12-09 ⭐4）
 
 
 ### 并发（JMM/锁/AQS/虚拟线程/线程池）
@@ -5430,5 +5433,206 @@ flowchart LR
 
 1. **"T 是不是越大越好？"**——不是，存在权衡：T 太大时分布过于平坦，软标签退化成"均匀分布 + 一阶 logit 差"，暗知识里的非线性结构（类别间的高阶关系）被抹掉，且数值上 softmax 饱和、有效梯度信号变弱；T 太小时又接近 hard label，蒸馏失去意义。经验值分类任务 2~10，需要网格搜索，且 T 与 α 要联合调（T 变了软标签项的"信息密度"就变了）。答出"T² 补偿保证了换 T 时学习率不必重调，但 α 仍需重搜"是细节分。
 2. **"学生的 logits 和教师的词表不一样怎么办？"**（LLM 蒸馏必踩的坑）——白盒 logits 蒸馏要求词表对齐，跨家族（Llama 教师 → Qwen 学生）词表不同就失效了。工程解法：① 退化为序列级蒸馏（只用文本，天然词表无关，这也是它成为主流的原因之一）；② 词表映射（universal logit蒸馏：按排序对齐 top-k 概率、或用双词表投影矩阵），但对 tokenizer 切分差异大的语言对效果打折；③ 同家族蒸馏（教师学生共享 tokenizer）是白盒路线最省事的场景。能主动指出"词表对齐是 LLM logits 蒸馏的第一道门槛"，说明真做过。
+
+---
+
+
+<a id="q88"></a>
+
+### Q88. 什么是安全点（Safepoint）？为什么一个 `for (int i = 0; ...)` 循环能让全 JVM 卡住几百毫秒？（🏷JVM 📅2026-12-09 ⭐难度5）
+
+**「考察点」** 区分"背 GC 参数"和"真懂 HotSpot 运行机制"的分水岭题：考察候选人对 STW 的底层实现（安全点轮询）、time-to-safepoint 问题、counted loop 与 strip mining 的理解，以及用 `-Xlog:safepoint` 排查毛刺的实战能力。
+
+**「参考答案」**
+
+**一、基础答案**
+
+先白话：**安全点就是"代码里预先埋好的、允许线程停下来接受检查的位置"**。GC、去优化、jstack 抓栈、偏向锁撤销这类 VM 操作需要"全世界静止"（STW, Stop-The-World），但线程不能停在任意一条机器指令上——停在两个位置之间时，JVM 可能说不清"这个寄存器里的是不是对象指针"。所以 JIT 编译代码时会在特定位置（方法返回前、循环回边、抛异常处）插入一条**安全点轮询（safepoint poll）**指令；VM 发起安全点时，所有 Java 线程必须一路跑到最近的 poll 处才能停下。
+
+从"发起安全点"到"所有线程都停好"的这段时间叫 **time-to-safepoint（TTSP）**。绝大多数线程几微秒就能停，但如果有线程正处在一个**没有埋 poll 的长循环**里，它就要把循环跑完才能停——其他几百个线程只能干等。这就是标题里"一个 int 循环卡住全 JVM"的由来。
+
+**二、深入原理**
+
+1. **poll 是怎么实现的？** HotSpot 用"主动式中断"：poll 指令本质是 `test` 一条读某个专用内存页的指令（x86 上近乎零开销）。平时那个页可读，test 直接通过；需要安全点时，VM 用 `mprotect` 把页设为不可读，线程执行到 poll 触发 SIGSEGV，被 JVM 的信号处理器接住，检查标志位后自行进入安全点阻塞。所以"停下来"不是 VM 从外部掐线程，而是线程自己撞墙后主动配合。
+
+2. **为什么 int 循环里没有 poll？——counted loop 优化。** C2 把"迭代次数可静态确定"的循环（典型：`int` 计数器、上界是循环不变量）称为 **counted loop**，并认定它"总会很快跑完"，为极致性能**默认不在循环体内插 poll**（对应标志 `UseCountedLoopSafepoints=false`）。而 `long` 计数器循环是 non-counted loop，每个回边都有 poll。这个差异是无数线上"周期性毛刺"事故的根因。
+
+3. **实测（本机 OpenJDK 17.0.21，程序：后台线程每 200ms 触发一次 `System.gc()` 强制进安全点，主线程反复跑 3 亿次迭代的循环，用 `-Xlog:safepoint` 记录）：**
+
+   | 配置 | 循环形态 | Reaching safepoint（TTSP）p50 | max |
+   |---|---|---|---|
+   | 默认 GC（本机为 Parallel，`LoopStripMiningIter=0`） | `for (int i...)` | **259 ms** | **339 ms** |
+   | 同上 | `for (long i...)` | 80 µs | 150 µs |
+   | `-XX:+UseG1GC`（strip mining 开，`LoopStripMiningIter=1000`） | `for (int i...)` | 82 µs | 2.1 ms |
+   | `-XX:+UseParallelGC -XX:+UseCountedLoopSafepoints` | `for (int i...)` | 85 µs | 0.21 ms |
+
+   日志原文（counted loop 场景）：
+   ```
+   Safepoint "GenCollectFull", Time since last: 237765875 ns, Reaching safepoint: 290438420 ns,
+             Cleanup: 41638 ns, At safepoint: 1930185 ns, Total: 292410243 ns
+   ```
+   注意读法：**Reaching safepoint ≈ 290ms（等线程停下来），At safepoint ≈ 1.9ms（真正干 GC 活）**——毛刺的大头根本不是 GC 本身，而是"等那个 int 循环跑完"。int 与 long 循环 TTSP 相差 **2000 倍以上**。
+
+4. **Loop Strip Mining（JDK 10+，G1 默认开启）**：把 counted loop 剥成两层——内层 1000 次迭代保持无 poll 的高性能"条纹"（strip），外层每条纹边界放一个 poll。既保住循环优化收益，又把 TTSP 上界压到微秒级。这就是为什么"同样的代码，换 G1 后毛刺消失"。Parallel GC 默认不开 strip mining，替代手段是 `UseCountedLoopSafepoints=true`（每次回边都 poll，牺牲少量吞吐）。
+
+```mermaid
+flowchart LR
+    A[VM 发起 Safepoint] --> B[mprotect 保护 poll 页]
+    B --> C1[线程1: 方法返回处撞 poll → 立即停]
+    B --> C2[线程2: non-counted 循环回边撞 poll → 立即停]
+    B --> C3[线程3: counted int 循环体内无 poll<br/>必须跑完 3 亿次迭代!]
+    C3 --> D[TTSP = 339ms<br/>全体干等]
+    C1 & C2 --> D
+```
+
+**三、排查与工程落地**
+
+- 开启 `-Xlog:safepoint:file=sp.log:time,uptime`（JDK 9+；JDK 8 用 `-XX:+PrintGCApplicationStoppedTime -XX:+PrintSafepointStatistics`）。
+- 看三个字段：`Reaching safepoint`（TTSP，等线程）、`At safepoint`（VM 操作耗时）、`Total`。**TTSP 大** → 有线程进不来（counted loop / 长时间 JNI / 大数组操作）；**At safepoint 大且操作是 GC** → 回到 GC 调优；**At safepoint 大且操作不是 GC** → 查是不是频繁 RevokeBias（JDK15 前）、Deoptimize、ThreadDump。
+- 定位肇事线程：TTSP 期间 jstack 是打不出来的（它本身也要安全点），可用 `jstack -F` 或 async-profiler；JDK 17 还有 `-Xlog:safepoint*=debug` 输出"哪个线程最后到达"（`SafepointSynchronize` 相关日志）。
+- 修复选项：① 换 G1/ZGC（strip mining / 并发化）；② Parallel 场景加 `-XX:+UseCountedLoopSafepoints`；③ 代码层面把巨长的纯计算 int 循环改 long 计数器，或分段处理；④ ZGC/Shenandoah 把大部分工作并发化，但"进安全点"这一步依然无法豁免（它们的 STW 只是短，不是没有）。
+
+**「追问陷阱」**
+
+1. **"STW 就是 GC 停顿吗？"**——不是，因果要反过来讲：**所有 STW 操作都以"进入安全点"为前提**，GC 只是最常见的一种。jstack、JIT 去优化、偏向锁撤销、`System.gc()`、甚至 JVMTI 断点都走安全点。所以"没开 GC 日志但接口有规律毛刺"时，恰恰要看 safepoint 日志里操作名不是 GC 的那些条目。答出"GC 日志只显示 GC 的 STW，safepoint 日志显示所有 STW"是实战分。
+2. **"ZGC 停顿只有亚毫秒，是不是就没有安全点问题了？"**——ZGC 仍有安全点（线程仍要在 poll 处停），只是它的 STW 阶段极短（根扫描等）。但 **TTSP 问题依旧存在**：如果某个 counted loop 300ms 不 poll，ZGC 一样要等它 300ms。所以 ZGC + `LoopStripMiningIter`（ZGC 下同样默认开启 strip mining）才是完整答案。能指出"低延迟 GC ≠ 免疫 time-to-safepoint"说明真理解了机制而不是背营销数字。
+
+---
+
+<a id="q89"></a>
+
+### Q89. DirectByteBuffer 的堆外内存到底靠什么释放？为什么堆监控一切正常、容器却被 OOMKilled？（🏷JVM 📅2026-12-09 ⭐难度4）
+
+**「考察点」** NIO 直接内存的生命周期管理：Cleaner/虚引用回收机制、`MaxDirectMemorySize` 配额、`DisableExplicitGC` 的经典事故组合，以及"Java 进程 RSS ≠ 堆"的容器时代排障能力。
+
+**「参考答案」**
+
+**一、基础答案**
+
+`ByteBuffer.allocateDirect(n)` 分配的内存**不在 Java 堆里**：堆内只放一个很小的 `DirectByteBuffer` 对象（几十字节的"遥控器"），真正的 n 字节通过 `unsafe.allocateMemory`（本质是 malloc）分配在 native 堆。好处是 IO 时 DMA 可以直接用这块内存，省掉"Java 堆 ↔ native 缓冲"的一次拷贝，且地址固定不受 GC 移动影响——这是 Netty、Kafka 客户端高性能的基础。
+
+代价是：**这块内存不归 GC 直接管**。它的释放靠 **Cleaner 机制**——每个 DirectByteBuffer 在堆内对象上挂了一个 `Cleaner`（`PhantomReference` 的子类，参见 Q36）。当**堆内的 DirectByteBuffer 对象**被 GC 判定不可达并回收时，Cleaner 的 `clean()` 被触发，执行 `unsafe.freeMemory` 归还堆外内存。一句话：**堆外内存的释放，依赖于堆内那个"遥控器"对象先被 GC 回收**。
+
+**二、深入原理 + 实测**
+
+1. **"堆很空 → GC 很少跑 → 堆外一直不还"的悖论。** DirectByteBuffer 对象本身很小（进 Eden 后可能熬不到 old 就被 Minor GC 回收，这是好情况；但如果是长期持有后释放，或堆很大而分配速率低，Full GC 迟迟不来），堆外内存就会长时间滞留。实测（JDK 17，`-Xmx64m -XX:MaxDirectMemorySize=256m`，分配 20×10MB 直接内存后清空引用）：
+
+   ```
+   baseline:                  directUsed=0 KB,      RSS=40 MB
+   after alloc 200MB direct:  directUsed=204800 KB, RSS=246 MB
+   after clear (no GC):       directUsed=204800 KB, RSS=246 MB   ← 引用没了,内存不还!
+   after System.gc():         directUsed=0 KB,      RSS=42 MB    ← Cleaner 触发,归还
+   ```
+
+2. **配额与 OOM。** 直接内存受 `-XX:MaxDirectMemorySize` 限制（不设置时**默认等于 `-Xmx`**）。分配时先走 `Bits.reserveMemory` 记账；到达上限时 JVM 不会立刻抛 OOM，而是**先主动 `System.gc()` 催 Cleaner 释放，再重试若干次**，仍不够才抛：
+
+   ```
+   java.lang.OutOfMemoryError: Cannot reserve 8388608 bytes of direct buffer memory
+                               (allocated: 268435456, limit: 268435456)
+   ```
+   注意这个 OOM **和堆完全无关**——堆可能才用了 5%，一样抛。错误信息里 `allocated`/`limit` 两个数字是定位直接内存问题的第一证据。
+
+3. **`-XX:+DisableExplicitGC` 的经典事故。** 上面第 2 点的自救手段就是 `System.gc()`。很多团队为了防止代码里乱调 `System.gc()` 造成 Full GC 毛刺而全局加 `-XX:+DisableExplicitGC`——**恰好掐断了直接内存的自救通道**。实测：加上该 flag 后，`bufs.clear(); System.gc();` 之后 `directUsed` 仍是 204800 KB，纹丝不动。正确姿势是用 `-XX:+ExplicitGCInvokesConcurrent`（在 G1 下把 System.gc() 变成并发周期，不产生长 STW，同时保留 Cleaner 触发能力）。
+
+4. **容器 OOMKilled 的账要这么算。** K8s/cgroup 杀进程看的是 **RSS**，而 `RSS ≈ 堆(committed) + Metaspace + 线程栈×N + Direct + CodeCache + glibc malloc arena + JNI 自分配`。堆监控（JMX/GC 日志）只看得到第一项。所以"堆正常但被 OOMKilled"的标准排查顺序：① NMT（`-XX:NativeMemoryTracking=summary` + `jcmd VM.native_memory`）看 JVM 自己的账；② `BufferPoolMXBean`（`jcmd GC.class_histogram` 之外，JConsole/VisualVM 的"缓冲区池"页，或上面实验用的代码方式）看 direct/mapped 用量；③ NMT 合计远小于 RSS 时，怀疑 glibc arena 碎片（设 `MALLOC_ARENA_MAX=2`）或 JNI 库泄漏（jemalloc + jeprof）。
+
+5. **主动释放的口子。** `((DirectBuffer) buf).cleaner().clean()` 可以立即释放，但 `sun.nio.ch.DirectBuffer` 是 JDK 内部 API，JDK 9+ 需要 `--add-opens java.base/sun.nio.ch=ALL-UNNAMED`。Netty 的做法是自己实现引用计数（`ReferenceCounted`/`release()`），不依赖 GC 时机——**框架用引用计数、应用靠 GC**，这是两条并行的生命周期管理路线。
+
+```mermaid
+flowchart TD
+    A["allocateDirect(n)"] --> B["堆内: DirectByteBuffer 对象<br/>(挂 Cleaner, 虚引用)"]
+    A --> C["堆外: unsafe.allocateMemory(n)<br/>Bits 记账 += n"]
+    B -->|引用可达| C
+    B -.->|"不可达 → GC 回收"| D["Cleaner.clean()"]
+    D --> E["unsafe.freeMemory<br/>堆外归还, 记账 -= n"]
+    F["分配失败(达 Max)"] -->|"JVM 自救"| G["System.gc() + 重试"]
+    G -.->|"被 DisableExplicitGC 掐断"| H["OOM: Cannot reserve ..."]
+```
+
+**「追问陷阱」**
+
+1. **"`-XX:MaxDirectMemorySize` 默认值是多少？"**——很多人答"无限制"，错。默认等于 `-Xmx`（由 `jdk.internal.misc.VM.maxDirectMemory()` 在启动时初始化）。追问延伸："那 `mapped` 内存（`FileChannel.map` 的 MappedByteBuffer）受这个限制吗？"——不受，mmap 不走 Bits 记账，只能靠 Cleaner 或手动 unmap（JDK 19+ 才有官方的 `MemorySegment`/`Arena` 方案，此前 unmap 都得靠反射调 `DirectByteBuffer.cleaner()` 或 `Unsafe.invokeCleaner`）。
+2. **"既然直接内存这么好，为什么不所有 IO 都用它？"**——分配/释放比堆内分配贵得多（malloc + 记账 + Cleaner 挂载，且释放依赖 GC 时机），小对象高频分配反而更慢；JDK 内部对**小于一定阈值**的场景会退回堆内 buffer 拷贝。直接内存的正确用法是**大块、长生命周期、复用**（池化），这正是 Netty PooledByteBufAllocator 的设计动机。答出"直接内存的收益在零拷贝，成本在生命周期管理，池化是对冲手段"即可过关。
+
+---
+
+<a id="q90"></a>
+
+### Q90. Lambda 表达式是匿名内部类的语法糖吗？讲讲 invokedynamic 和 LambdaMetafactory 的完整链路（🏷JVM 📅2026-12-09 ⭐难度4）
+
+**「考察点」** 打破"lambda = 匿名类简写"的误解：考察 invokedynamic 工作机制、lambda 的运行时类生成（hidden class）、捕获变量如何变成构造参数、无捕获 lambda 的实例缓存，以及可序列化 lambda 的 SerializedLambda 细节。
+
+**「参考答案」**
+
+**一、基础答案**
+
+**不是语法糖，两者的实现机制完全不同。** 匿名内部类在**编译期**就生成独立的 class 文件（`Outer$1.class`），每次执行到 `new` 就实例化一次。Lambda 在编译期**不生成任何实现类**：lambda 体被编译成**当前类的一个私有方法**（`lambda$main$0` 之类），lambda 出现的位置只留下一条 **`invokedynamic`（indy）**指令；**运行时**第一次执行到这条指令，才由 `LambdaMetafactory` 动态生成实现函数式接口的类（JDK 15+ 是 hidden class）。
+
+**二、深入原理 + 实测**
+
+1. **编译产物长什么样？** 实测（JDK 17，`javap -c -v`）：
+
+   ```java
+   int x = 42;
+   IntSupplier capturing = () -> x;      // 捕获局部变量
+   Runnable anon = new Runnable() {      // 对照:匿名内部类
+       public void run() { System.out.println(x); }
+   };
+   ```
+   字节码：
+   ```
+   4: invokedynamic #7  // InvokeDynamic #0:getAsInt:(I)Ljava/util/function/IntSupplier;
+   ...
+   10: new #11           // class LambdaDemo$1     ← 匿名类才有 new + 独立 class 文件
+   ```
+   常量池 BootstrapMethods 段：
+   ```
+   #198 = MethodHandle REF_invokeStatic java/lang/invoke/LambdaMetafactory.metafactory:(...)CallSite;
+   #206 = MethodHandle REF_invokeStatic LambdaDemo.lambda$main$1:(I)I   ← lambda 体本体
+   ```
+   三个关键点：**①** lambda 体变成了私有静态方法 `lambda$main$1(int)`——**捕获的 `x` 不是字段，而是方法参数**（签名里的 `(I)` 就是捕获值）；**②** 匿名类生成了 `LambdaDemo$1.class` 文件，lambda 的目录里没有任何对应 class；**③** indy 的 bootstrap 指向 `LambdaMetafactory.metafactory`。
+
+2. **运行时链路。** 首次执行 indy → JVM 调用 bootstrap 方法 `metafactory(lookup, "getAsInt", 动态签名, 实例化类型, 实现方法句柄 lambda$main$1, 动态签名)` → LambdaMetafactory 用 ASM 在内存里生成一个实现 `IntSupplier` 的类并通过 `Lookup.defineHiddenClass` 定义为 **hidden class**（不出现在常规类加载体系里，类名形如 `LambdaDemo$$Lambda$4/0x00007c49f9001cc0`，实测输出；JDK 15 前用的是 `Unsafe.defineAnonymousClass`）→ 返回一个 `CallSite`（内含 MethodHandle）→ JVM 把这个 callsite **常量折叠**回 indy 位置，之后每次执行直接走它，无反射开销，C2 还能进一步内联。
+
+   用 `-Djdk.internal.lambda.dumpProxyClasses=./proxydump` 实测导出生成类：
+   ```
+   final class LambdaDemo$$Lambda$2 implements java.util.function.IntSupplier {
+     private final int arg$1;              // ← 捕获值成为字段,经构造器传入
+     private LambdaDemo$$Lambda$2(int);
+     public int getAsInt();                // ← 转发到 LambdaDemo.lambda$main$1(arg$1)
+   }
+   ```
+
+3. **无捕获 lambda 是单例缓存的。** 实测：
+   ```
+   non-capturing same instance: true    ← 两次获取 () -> {} 是同一个对象
+   capturing same instance: false       ← 捕获值的每次都新建
+   lambda class: LambdaDemo$$Lambda$4/0x00007c49f9001cc0
+   anon class:   LambdaDemo$1
+   ```
+   原因：无捕获时实现类无需任何状态，LambdaMetafactory 直接返回一个持常量实例的 `ConstantCallSite`。所以"lambda 每次都会 new 对象"是错的——**无捕获 lambda 连对象都只创建一次**，比匿名内部类（每次 new）更省。
+
+4. **为什么 JDK 要设计得这么绕（不在编译期直接生成类）？** 这是 JEP/JSR-335 的明确取舍：① **策略可演进**——lambda 的"翻译策略"被推迟到运行时，未来 JVM 改进生成方式（如换成更轻的调用适配、值类型），**几十年前编译的老字节码自动受益**，不用重新编译；② **惰性**——从不执行的 lambda 零成本；③ **避免类爆炸**——大量 lambda 的类文件会撑大 jar、拖慢类加载和 Metaspace；④ 语义上 lambda 不是"必须是一个类"，运行时有更多自由度（单例缓存、hidden class 随宿主类一起卸载，天然规避匿名类持有 ClassLoader 泄漏的经典问题）。
+
+5. **序列化 lambda 的暗门。** 给函数式接口叠加 `Serializable`（`(SerializableFunction & Function<Integer,Integer>) (i -> i * 2)`），生成的类会带一个 `writeReplace()` 方法，返回 `java.lang.invoke.SerializedLambda`——它不序列化对象本身，而是序列化"配方"：实现类名、实现方法名（`lambda$main$5`）、捕获值数组。实测 `writeReplace -> java.lang.invoke.SerializedLambda`。这解释了 Spark/Flink 的两个坑：**lambda 所在类改名/重构后，反序列化旧任务直接炸**（配方里记的是名字）；**捕获了外部 `this` 会把整个外围对象连带序列化**（经常炸出 NotSerializableException）。
+
+```mermaid
+sequenceDiagram
+    participant J as javac(编译期)
+    participant VM as JVM(首次执行 indy)
+    participant LM as LambdaMetafactory
+    participant C2 as JIT(后续执行)
+    J->>J: lambda 体 → 私有方法 lambda$main$0<br/>原位留下 invokedynamic
+    VM->>LM: 调用 bootstrap metafactory(...)
+    LM->>LM: ASM 生成 $$Lambda 类<br/>defineHiddenClass
+    LM-->>VM: 返回 CallSite(持实例/构造器)
+    VM->>C2: callsite 常量折叠回 indy 位置
+    C2->>C2: 直接调用+内联, 零反射开销
+```
+
+**「追问陷阱」**
+
+1. **"lambda 里的 `this` 指向谁？匿名类呢？"**——lambda 的 `this` 指向**外围类实例**（lambda 体就是外围类的一个方法，词法作用域，没有自己的 this）；匿名类的 `this` 指向**匿名类自己**。这也是"lambda 无法递归调用自己/无法在体内引用自身类型"的原因。面试写出 `Runnable r = () -> System.out.println(this);` 打印外围对象，就是满分信号。
+2. **"indy 每次执行都要走 bootstrap 吗？性能会不会差？"**——不会。bootstrap 只在**首次**执行时调用一次，返回的 CallSite 被链接回该 indy 指令；lambda 用的是 ConstantCallSite（不可变），之后就是普通的 MethodHandle 调用，JIT 充分内联后与手写匿名类等价甚至更快（生成类是 `final`、方法调用点是单态的，利于内联；匿名类如果有多态实现反而难内联）。能补充"字符串拼接 `+` 在 JDK 9+ 也改用了 invokedynamic（`StringConcatFactory.makeConcatWithConstants`，本实验字节码里就有）"是加分项——说明理解 indy 是"晚绑定策略"的通用基础设施，不是 lambda 专属。
 
 ---
