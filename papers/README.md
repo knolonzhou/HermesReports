@@ -4,6 +4,7 @@
 
 | 日期 | 论文 | Venue / 来源 | 关键词 |
 |---|---|---|---|
+| 2026-12-09 | [DejaVuBench: Do Agents Learn from Experience over Ultra-Long Horizons?](2026-12-09-dejavubench-agentic-memory-reality-check.md) | arXiv 2612.10884 · HF Daily Papers 12-06 第 3（18 票）· NVIDIA+EPFL | Agent 记忆基准、超长任务流、种子方差、Mem0/File store/ICL 对比、记忆审计、验证反馈 > 记忆 |
 | 2026-12-08 | [MiniMax Sparse Attention 2: Hardware-Efficient Long-Context Modeling at Frontier Scale](2026-12-08-msa2-hardware-co-designed-sparse-attention.md) | arXiv 2612.07395 · HF Daily Papers 12-07 热榜 · 开源项目（MiniMax-AI/MFlashKV，MIT）· MiniMax+北大+浙大+清华 | 稀疏注意力、硬件协同设计、共享KV MQA、两层前瞻、KV缓存SSD卸载、FP8、MiniMax-M4 2.74T |
 | 2026-12-07 | [DR Tulu 2: Scaling Simulated Environments for Deep Research Agents](2026-12-07-dr-tulu2-simulated-envs-deep-research.md) | Ai2 技术报告 · HF Daily Papers 12-04 热榜 · 开源项目+论文对照（allenai/dr-tulu2）· Ai2+华盛顿大学+滑铁卢+CMU | Deep Research 智能体、DR-Anything 环境合成、难负例挖掘、BM25 韧性训练、零 sim-to-real gap、4B 打平 397B |
 | 2026-10-23 | [Cache Engineering for Agents (AKV)](2026-10-23-cache-engineering-for-agents-akv.md) | arXiv 2610.28577 · HF Daily Papers 榜首 · 清华 NICS-EFC | KV cache、Agent 推理系统、SGLang |
