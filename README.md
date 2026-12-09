@@ -112,6 +112,7 @@ HermesReports/
 ## 📖 最新内容
 
 ### 前沿日报
+- [2026-12-10 前沿日报](reports/2026-12-10-frontier-daily.md)
 - [2026-12-09 前沿日报](reports/2026-12-09-frontier-daily.md)
 - [2026-12-08 前沿日报](reports/2026-12-08-frontier-daily.md)
 - [2026-12-07 前沿日报](reports/2026-12-07-frontier-daily.md)
@@ -141,7 +142,6 @@ HermesReports/
 - [2026-10-26 前沿日报](reports/2026-10-26-frontier-daily.md)
 - [2026-10-25 前沿日报](reports/2026-10-25-frontier-daily.md)
 - [2026-10-24 前沿日报](reports/2026-10-24-frontier-daily.md)
-- [2026-10-23 前沿日报](reports/2026-10-23-frontier-daily.md)
 
 ### 购物比价
 - [2026-10-22 · SATA 硬盘全网比价大数据报告](shopping/reports/2026-10-22-sata-storage-deals-bigdata.md)
