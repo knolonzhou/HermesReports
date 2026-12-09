@@ -47,6 +47,9 @@
 - [Q79. ThreadLocal 凭什么线程隔离？key 是弱引用为什么还会内存泄漏？线程池 + ThreadLocal 的串数据事故](#q79)（📅2026-11-19 ⭐4）
 - [Q80. ConcurrentHashMap 如何做到高并发？1.8 为什么抛弃分段锁改成 CAS + synchronized 锁桶头？](#q80)（📅2026-11-19 ⭐5）
 - [Q81. CompletableFuture 异步编排：thenApply/thenCompose/allOf 怎么选？回调到底在哪个线程执行？](#q81)（📅2026-11-19 ⭐4）
+- [Q91. CountDownLatch、CyclicBarrier、Semaphore 三者怎么选？底层凭什么都是 AQS——共享模式与 PROPAGATE 传播唤醒](#q91)（📅2026-12-10 ⭐4）
+- [Q92. ReentrantLock 公平锁为什么默认不启用？实测吞吐差 500 倍——"插队"赚在哪？Condition 双队列协作](#q92)（📅2026-12-10 ⭐4）
+- [Q93. 线上接口全部卡死怀疑死锁：定位工具链、jstack 输出读法与四条件工程破法（实测）](#q93)（📅2026-12-10 ⭐4）
 
 ### 算法·LeetCode 高频题
 - [Q4. 无重复字符的最长子串（LC3）](#q4)（📅2026-10-24 ⭐3）
@@ -5634,5 +5637,231 @@ sequenceDiagram
 
 1. **"lambda 里的 `this` 指向谁？匿名类呢？"**——lambda 的 `this` 指向**外围类实例**（lambda 体就是外围类的一个方法，词法作用域，没有自己的 this）；匿名类的 `this` 指向**匿名类自己**。这也是"lambda 无法递归调用自己/无法在体内引用自身类型"的原因。面试写出 `Runnable r = () -> System.out.println(this);` 打印外围对象，就是满分信号。
 2. **"indy 每次执行都要走 bootstrap 吗？性能会不会差？"**——不会。bootstrap 只在**首次**执行时调用一次，返回的 CallSite 被链接回该 indy 指令；lambda 用的是 ConstantCallSite（不可变），之后就是普通的 MethodHandle 调用，JIT 充分内联后与手写匿名类等价甚至更快（生成类是 `final`、方法调用点是单态的，利于内联；匿名类如果有多态实现反而难内联）。能补充"字符串拼接 `+` 在 JDK 9+ 也改用了 invokedynamic（`StringConcatFactory.makeConcatWithConstants`，本实验字节码里就有）"是加分项——说明理解 indy 是"晚绑定策略"的通用基础设施，不是 lambda 专属。
+
+---
+
+<a id="q91"></a>
+
+### Q91. CountDownLatch、CyclicBarrier、Semaphore 三者怎么选？底层凭什么都是 AQS——讲讲共享模式和 PROPAGATE 传播唤醒（🏷并发 📅2026-12-10 ⭐难度4）
+
+**「考察点」** 是否只会背"一个等待、一个互等、一个限流"的表格，还是真理解三者在 AQS 共享模式下的实现差异（state 语义、唤醒传播、可复用性）。
+
+**「参考答案」**
+
+**基础答案：** 三者都是"线程协作"工具，但协作模型不同：
+
+| 工具 | 协作模型 | state 语义 | 可复用 | 典型场景 |
+|---|---|---|---|---|
+| CountDownLatch | 一等多 / 多等多（单向） | 剩余计数，减到 0 放行 | ❌ 一次性 | 主线程等 N 个子任务完成；发令枪模式 |
+| CyclicBarrier | N 个线程互相等齐 | 复用同一个锁+Condition 实现计数 | ✅ 自动开启下一代 | 分阶段并行计算，每阶段等所有人算完 |
+| Semaphore | 无协作，纯资源配额 | 剩余许可数（可 >1） | ✅ | 限流、连接池、限定并发数 |
+
+关键区别一句话：**Latch 是"事件计数"，Barrier 是"会合点"，Semaphore 是"资源池"**。Latch 的 `countDown()` 线程自己不阻塞，`await()` 的线程才阻塞；Barrier 的每个参与者到达后都阻塞，最后一个到达者触发屏障并顺带执行 barrierAction。
+
+**深入原理：**
+
+1. **CountDownLatch = AQS 共享模式的教科书**。`Sync extends AbstractQueuedSynchronizer`，state 初始化为计数 N。
+   - `await()` → `tryAcquireShared`：`return (getState() == 0) ? 1 : -1;`——state 不为 0 就返回负数，进入 AQS 共享排队 park。
+   - `countDown()` → `tryReleaseShared`：CAS 自旋把 state 减 1，**减到 0 时返回 true**，触发 `doReleaseShared()`。
+   - `doReleaseShared` 是共享模式的灵魂：唤醒队头后继后，**后继线程拿到许可会继续向后传播唤醒**（`setHeadAndPropagate`），像多米诺一样把整条等待队列全部放行。为什么独占模式不需要？因为独占一次只放一个人；共享模式一次 release 可能让 N 个等待者同时满足条件。
+   - **PROPAGATE 状态（-3）存在的意义**：并发 release 时存在"唤醒丢失"竞态——线程 A 执行 doReleaseShared 读头节点 waitStatus=0（已被别人改过），决定不 unpark；恰好此时另一个 release 也判断无需传播，最后一个等待者就永远睡了。PROPAGATE 把"我释放过、传播责任未完成"记在头节点上，保证传播链不断。这是 AQS 源码里最难懂的一段，面试能讲到这里就是满分信号。
+   - **不可复用的原因**：state 减到 0 后没有任何路径把它加回去；`await` 的判断是 `state==0` 而非"代际编号"。
+
+2. **CyclicBarrier 根本不用 AQS 的 state**——它内部是一把 **ReentrantLock + 一个 Condition（trip）**。`await()` 逻辑：代计数 count 减 1；减到 0 的最后一名线程执行 barrierAction，然后 `nextGeneration()`：`trip.signalAll()` 唤醒全部 + count 重置 + generation+1（这就是"可循环"）。其他人 `trip.await()` 挂起。**为什么 signalAll 不怕惊群？** 因为屏障语义本来就是全员放行，不是抢一个资源。**破损机制**：任一等待线程被中断/超时，屏障进入 broken 状态，其余等待者立刻抛 `BrokenBarrierException` 而不是傻等——这是比 Latch 工程上更友好的地方（Latch 一个 countDown 线程崩了，await 者永远等下去，除非用 `await(timeout)`）。
+
+3. **Semaphore 的共享 acquire 与 Latch 的差别**：`tryAcquireShared` 是 CAS 自旋"扣减许可"，扣成负数才排队——多个线程可以**同时**成功通过（只要许可够），而 Latch 是"要么全放行要么全等待"的开关量。`release()` 增加许可并 `doReleaseShared` 传播唤醒。另外 Semaphore 的 state 允许被"超发"（release 比 acquire 多调用，许可数会超过初始值），构造时不校验持有者身份——它不是锁，没有"谁持有"的概念，这也是它能做跨进程配额思想（如分布式限流的单机部分）的原因。
+
+**实测验证**（JDK 17，三个工具各跑一组，输出如下）：
+
+```java
+// 1) 发令枪: 12 个 worker 在 startGun.await() 挂起, 主线程 countDown 后同时放行
+// 2) Semaphore(3): 12 线程抢 3 个许可, 统计临界区实际最大并发
+// 3) CyclicBarrier(3): 3 线程两轮 await, 验证自动开启下一代
+```
+
+```text
+[Latch] 发令前 completed=0
+[Latch] 发令后 completed=12 (expect 12)
+[Semaphore] permits=3, 实测临界区最大并发=3 (expect <=3)
+[Barrier] 阶段完成, 屏障动作执行(最后到达者跑)   ← 打印两次 = 两代都触发
+[Barrier] 阶段1=3 阶段2=3 (expect 3 3), isBroken=false
+```
+
+```mermaid
+graph TD
+    subgraph AQS共享模式
+        R[release/countDown/release许可] --> CAS[CAS 修改 state]
+        CAS -->|state 达标| DR[doReleaseShared]
+        DR -->|unpark 头后继| P1[等待者1 醒来]
+        P1 -->|setHeadAndPropagate 继续传播| P2[等待者2 醒来]
+        P2 -.多米诺式全放行.- P3[...]
+    end
+    subgraph CyclicBarrier
+        L[ReentrantLock + Condition trip] --> N[最后到达者: barrierAction → signalAll → generation+1]
+    end
+```
+
+**「追问陷阱」**
+
+1. **"CountDownLatch 的 countDown 线程挂了（异常退出没 countDown），await 的线程怎么办？"**——永远阻塞。这是 Latch 最经典的生产事故：`countDown()` 必须放 `finally`，且消费侧优先用 `await(timeout, unit)` 兜底。追问"CyclicBarrier 有这问题吗"——没有，它有 broken 机制：一个参与者中断/超时，全体立刻抛 BrokenBarrierException 快速失败。**这个对比就是选型依据之一**。
+2. **"Semaphore(1) 和 ReentrantLock 有什么区别？"**——表面都是互斥，本质不同：Semaphore 无持有者概念，**A 线程 acquire、B 线程 release 完全合法**（锁必须由持有者 unlock，否则抛 IllegalMonitorStateException）。因此 Semaphore(1) 可以做"跨线程的令牌传递"（生产者放令牌、消费者取令牌），但不能做可重入互斥——同一线程两次 acquire 会把自己锁死（不可重入）。
+
+---
+
+<a id="q92"></a>
+
+### Q92. ReentrantLock 的公平锁为什么默认不启用？实测公平/非公平吞吐差 500 倍——"插队"到底赚在哪？顺便讲透 Condition 的双队列协作（🏷并发 📅2026-12-10 ⭐难度4）
+
+**「考察点」** 能否用"上下文切换成本"解释非公平锁的吞吐优势（而不是背结论），以及是否真正理解 Condition 的 await/signal 是在两个队列之间搬运节点。
+
+**「参考答案」**
+
+**基础答案：** ReentrantLock 默认非公平。两者唯一的代码差异在 `tryAcquire` 的第一行：
+
+```java
+// 非公平 NonfairSync: 上来直接抢
+if (!hasQueuedPredecessors() && compareAndSetState(0, acquires)) { ... }
+// 公平 FairSync: 多了 hasQueuedPredecessors() —— 队列里有人比我先来, 我就不抢, 乖乖排队
+```
+
+非公平允许"刚释放锁的线程"或"刚到达的线程"**越过队列直接 CAS 抢锁**。赚在哪：锁释放的瞬间，队列里的等待者还在 park 状态，唤醒它需要 unpark → 操作系统调度 → 上下文切换 → 线程恢复执行，微秒级；而正在 CPU 上跑的线程立刻重抢是纳秒级。**锁的空闲窗口极短时（临界区快进快出），非公平模式大概率让"还热着的线程"连续持有，省掉整轮切换**——这就是吞吐量差距的来源。代价：队列中线程可能被反复插队而饥饿（实践中罕见，因为插队者也要拼 CAS 成功率）。
+
+**实测数据**（JDK 17，8 线程 × 30 万次空临界区 lock/unlock，同一台机器连跑两轮）：
+
+```text
+[非公平锁] counter=2400000 (expect 2400000), 耗时=67 ms   / 第二轮 83 ms
+[公平锁]   counter=2400000 (expect 2400000), 耗时=35605 ms / 第二轮 42086 ms
+```
+
+**约 500 倍差距**。注意这是**极端场景**：临界区为空（锁持有时间 ≈ 0），每次 unlock 后都有大量线程可插队，公平锁被迫每次走完整的 unpark→调度→恢复链路。真实业务临界区有实际工作量时差距会缩小到几倍以内，但方向不变。**面试表述要点：先给机制（省上下文切换），再给自己的实测数量级，最后主动声明"空临界区是压力测试上限，生产差距没这么夸张"——展示工程判断力而不是背书。**
+
+**深入原理：**
+
+1. **可重入的实现**：state 记重入次数，`tryAcquire` 里若 `getExclusiveOwnerThread() == current` 则 state+1 直接通过（**重入时公平/非公平无差别**，不用排队）；`unlock` state-1，减到 0 才真正释放并唤醒后继。对比 synchronized：重入计数在 Mark Word/monitor 里，机制同构。
+2. **Condition 的双队列协作**（这是和 synchronized 的 wait/notify 最大的架构差异）：
+   - 每个 Condition 内部维护一条**单向条件队列**；AQS 本体有一条**双向同步队列**。
+   - `await()`：持锁线程把自己包成 Node **加入条件队列尾部 → 完全释放锁（重入几次释放几次）→ park**。释放锁是必须的——否则生产者等"不满"、消费者拿不到锁永远无法消费，自己就死锁了。
+   - `signal()`：把**条件队列头节点转移到同步队列尾部**，并把 waitStatus 从 CONDITION 改为 0——它只是给等待者"重新抢锁的参赛资格"，**不是立刻恢复执行**。被 signal 的线程要等同步队列前面的线程释放锁后，从 `await()` 返回，此时**必须重新检查条件**（while 循环而非 if）。
+   - **为什么 await 必须放在 while 里？** 三个理由：① 虚假唤醒（JVM 规范允许 park 无理由返回）；② signal 到实际拿到锁之间，条件可能又被别的线程改掉（经典：signal 一个消费者后，另一个线程抢先入队把缓冲区又填满了）；③ 中断/超时路径也会从 await 返回。
+   - **多个 Condition 的价值**：synchronized 只有一个等待集，notify 无法区分"等不满的"和"等不空的"，只能 notifyAll 全叫醒再竞争（惊群）；ReentrantLock 可以建 notFull / notEmpty 两个条件队列，**signal 精确投递到对应队列的一个节点**，唤醒量从 O(全部等待者) 降到 O(1)。
+3. **有界缓冲区完整实现**（生产者-消费者，实测 2 生产者 × 2 消费者 × 各 5000 个元素，容量 16）：
+
+```java
+final int CAP = 16;
+ReentrantLock lock = new ReentrantLock();
+Condition notFull  = lock.newCondition();
+Condition notEmpty = lock.newCondition();
+ArrayDeque<Integer> buf = new ArrayDeque<>();
+
+// 生产端
+lock.lock();
+try {
+    while (buf.size() == CAP) notFull.await();   // while 防虚假唤醒
+    buf.addLast(v);
+    notEmpty.signal();                            // 精确叫醒一个消费者
+} finally { lock.unlock(); }
+
+// 消费端对称: while (buf.isEmpty()) notEmpty.await(); ... notFull.signal();
+```
+
+实测输出：`生产总和=50005000 消费总和=50005000 expect=50005000 buf剩余=0 match=true`——不丢不重不死锁。
+
+```mermaid
+sequenceDiagram
+    participant P as 生产者线程
+    participant SQ as AQS 同步队列
+    participant CQ as notFull 条件队列
+    participant C as 消费者线程
+    P->>P: buf 满, notFull.await()
+    P->>CQ: 入条件队列 + 释放锁 + park
+    C->>C: 消费一个, notFull.signal()
+    C->>SQ: 把 P 的节点搬到同步队列尾
+    Note over P: P 醒来≠立刻执行<br/>还要在同步队列重新抢到锁
+    P->>P: await() 返回, while 重查条件, 继续生产
+```
+
+**「追问陷阱」**
+
+1. **"公平锁完全没用吗？什么场景必须用公平？"**——不是。公平锁的价值是**保证等待时间上界**：当临界区较长、线程数多、且业务要求"不能有人等死"时（如资源申请排队、需要可预测延迟的场景）值得付出吞吐代价。另外非公平锁的饥饿在长临界区下反而不明显（插队窗口只在锁释放瞬间）。能答出"默认非公平是吞吐与公平的工程折中，而非'公平是错的'"即可过关。
+2. **"signal 和 signalAll 怎么选？signal 会丢唤醒吗？"**——条件同质（唤醒任何一个都能推进）用 signal，省惊群开销；条件异质（不同等待者等的条件不同，如按优先级取任务）必须 signalAll。signal 不丢唤醒的前提是**调用者持锁**（Condition 的 signal 要求在 lock 内调用，否则抛 IllegalMonitorStateException）——持锁保证了"改条件 + signal"的原子性：被 signal 者醒来重新抢锁时，条件变更一定已经发生（happens-before 由锁保证）。反过来这也是"为什么 Condition 的 signal 不像 notify 那样容易写出 lost-wakeup"的答案。
+
+---
+
+<a id="q93"></a>
+
+### Q93. 线上接口全部卡死，怀疑死锁：完整说出定位工具链和 jstack 输出怎么读，再讲清死锁四条件的工程破法（🏷并发 📅2026-12-10 ⭐难度4）
+
+**「考察点」** 不是背"互斥、持有并等待、不可剥夺、循环等待"四条件，而是有没有真的在线上抓过死锁：工具链顺序、jstack 输出的读法、以及 jstack 检测不到的"隐形死锁"。
+
+**「参考答案」**
+
+**基础答案：** 定位工具链按优先级：
+
+1. **`jstack <pid>`**（或 `jcmd <pid> Thread.print`，容器里没 JDK 时用 `kill -3 <pid>` 打到 stdout）：输出末尾自动做死锁检测，有死锁直接打印 `Found one Java-level deadlock` 和环上每个线程"等待哪把锁、被谁持有"。
+2. **`jconsole` / `jvisualvm`**：图形界面"检测死锁"按钮，本质同 jstack。
+3. **Arthas `thread -b`**：一条命令直接输出阻塞其他线程的元凶（**还能查出 synchronized/Lock 之外的"逻辑死锁"**，如线程池互等——见追问）。生产环境首选，因为不用重启、不用本地转发端口。
+4. **代码内自检**：`ThreadMXBean.findDeadlockedThreads()` 返回死锁线程 ID，配合监控做主动告警（返回 `long[]` 而非 ThreadInfo[]，需再调 `getThreadInfo(ids, lockedMonitors=true, lockedSynchronizers=true, maxDepth)` 解析——这个 API 细节很多人写错）。
+
+**实测演示**（本机 JDK 17，构造经典交叉加锁死锁：worker-1 持 lockA 等 lockB，worker-2 持 lockB 等 lockA）：
+
+jstack 抓到的死锁段（真实输出）：
+
+```text
+Found one Java-level deadlock:
+=============================
+"worker-1":
+  waiting to lock monitor 0x00007bdd30000fe0 (object 0x00000000f369b470, a java.lang.Object),
+  which is held by "worker-2"
+"worker-2":
+  waiting to lock monitor 0x00007bdd34000fe0 (object 0x00000000f369b460, a java.lang.Object),
+  which is held by "worker-1"
+```
+
+worker-1 的线程栈——**读法要点**在这几行：
+
+```text
+"worker-1" #12 prio=5 os_prio=0 cpu=0.61ms elapsed=9.05s tid=0x... nid=0x11eba0
+   waiting for monitor entry  [0x00007bddc9cfd000]
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at DeadlockDemo.lambda$main$0(DeadlockDemo.java:12)
+	- waiting to lock <0x00000000f369b470> (a java.lang.Object)   ← 想要的锁
+	- locked <0x00000000f369b460> (a java.lang.Object)            ← 已持有的锁
+```
+
+三个关键字段：① `BLOCKED (on object monitor)` = 卡在 synchronized（如果是 Lock 死锁，状态是 `WAITING (parking)`，栈里是 `LockSupport.park` → `AbstractQueuedSynchronizer`）；② `waiting to lock <地址X>` 与 `locked <地址Y>`——把两个线程的 X/Y 交叉对照就是环；③ `cpu=0.61ms`——死锁线程几乎不耗 CPU，**"CPU 不高但接口全超时"正是死锁的画像**（区别于死循环/频繁 GC）。
+
+应用内 `findDeadlockedThreads()` 同时刻输出：
+
+```text
+>>> findDeadlockedThreads 发现 2 个死锁线程ID:
+    worker-1 等待锁: java.lang.Object@9807454 持有者: worker-2
+    worker-2 等待锁: java.lang.Object@27bc2616 持有者: worker-1
+```
+
+**深入原理：**
+
+1. **死锁四条件的工程破法**（按性价比排序）：
+   - **破坏"循环等待"——全局锁排序**：给所有锁定义全序（如按对象 hashCode / 业务 ID / 枚举 ordinal），任何线程都按同一顺序加锁，环就无法闭合。这是**成本最低、最该默认采用**的手法（转账场景按账户 ID 排序加锁是标准答案）。
+   - **破坏"持有并等待"——tryLock 超时退避**：`lock.tryLock(500, MILLISECONDS)` 拿不到第二把锁时，**释放已持有的锁** + 随机退避后整体重试。ReentrantLock 独有能力（synchronized 做不到超时放弃）。注意退避要随机化，否则两个线程同步重试会进入**活锁**（都在动、都在互相让，谁也不推进）。
+   - **破坏"不可剥夺"**：数据库层用 `SELECT ... FOR UPDATE NOWAIT`；Java 层等价物就是 tryLock。
+   - **互斥条件**：不可破坏（锁的意义所在），无工程手段。
+   - 更釜底抽薪的一条：**减少锁的持有范围与数量**——能用不可变对象/无锁结构（ConcurrentHashMap、LongAdder）就不加锁，一把锁都不需要自然不会死锁。
+2. **jstack 检测的边界**：`Found one Java-level deadlock` 只覆盖**对象监视器（synchronized）和 java.util.concurrent 自己的 Lock**（AQS 把 owner 线程记录在 exclusiveOwnerThread，JVM 能建等待图）。检测不到的：① **跨进程资源环**（线程 A 持本地锁等 DB 行锁，DB 会话又在等 A 进程的接口——JVM 视角无环）；② **线程池饥饿死锁**（父任务占满池内所有线程等子任务，子任务在队列里永远排不上——没有锁环，只有"池→队列"的隐式等待，`thread -b` 也查不出，要靠 `jstack` 看"所有 worker 都 WAITING 在 Future.get"的模式识别）；③ **分布式死锁**（跨服务调用环，需要全链路 trace 聚合分析）。
+3. **预防机制产品化**：在代码评审 checklist 中加入"多把锁必须排序"；用 `ThreadMXBean.findDeadlockedThreads()` 做定时自检（每分钟）并接入告警；压测阶段用 jcstress 验证并发正确性。
+
+```mermaid
+graph LR
+    A[接口全超时 + CPU 不高] --> B[jstack / arthas thread -b]
+    B --> C{有 Found deadlock?}
+    C -->|是| D[读 waiting to lock 与 locked<br/>对照地址找出环 + 定位代码行]
+    C -->|否| E[排查隐形死锁:<br/>全部 worker WAITING 在 Future.get?<br/>DB 行锁等待? 跨服务调用环?]
+    D --> F[修复: 全局锁排序 / tryLock 超时退避]
+    E --> F
+```
+
+**「追问陷阱」**
+
+1. **"死锁、活锁、饥饿分别是什么？怎么区分？"**——死锁：线程全部 BLOCKED/WAITING，系统静止；活锁：线程在 RUNNABLE **持续消耗 CPU** 但状态互相抵消不推进（典型：两人走廊相遇反复互相让路；工程典型：消息消费失败重回队头，两个消费者不断拿到同一条毒消息重试）；饥饿：低优先级线程长期抢不到资源但系统整体在推进（公平性问题的极端化，非公平锁+高竞争是温床）。区分手段：jstack 抓两次间隔 5 秒——死锁栈完全不变，活锁栈在变但业务状态不前进，饥饿则大部分线程正常只有个别长期排队。
+2. **"线程池饥饿死锁给个具体例子？"**——单线程池提交父任务，父任务内部再向**同一个池**提交子任务并 `Future.get()` 等待：父任务占住唯一线程挂起等子任务，子任务永远在队列里排不上——无锁环、findDeadlockedThreads 查不出、jstack 只显示一个线程 WAITING 在 get。**解法：不同层级的任务用不同的池（隔离），或改用 CompletableFuture 组合而非阻塞等待，或 ForkJoinPool 的 ManagedBlocker**。能主动说出"这也是为什么阿里规约禁止用 Executors.newFixedThreadPool 处理有父子依赖的任务流"是加分项。
 
 ---
