@@ -18,6 +18,9 @@
 - [Q61. @Configuration 的 proxyBeanMethods：Full 模式和 Lite 模式差在哪？为什么 @Bean 方法互相调用还能保证单例？](#q61)（📅2026-11-13 ⭐4）
 - [Q62. 从浏览器发出请求到 Controller 返回 JSON，讲讲 DispatcherServlet 的完整处理流程](#q62)（📅2026-11-13 ⭐3）
 - [Q63. Spring 的单例 Bean 是线程安全的吗？把 prototype Bean 注入单例 Bean 会发生什么，怎么解？](#q63)（📅2026-11-13 ⭐4）
+- [Q94. 讲讲 refresh()：Spring 容器启动的 12 步主流程里，Bean 到底是在哪一步被创建的？](#q94)（📅2026-12-11 ⭐5）
+- [Q95. @EnableAsync / @EnableCaching 是怎么"生效"的？手写一个 @EnableXxx 需要哪几种零件？](#q95)（📅2026-12-11 ⭐4）
+- [Q96. @Async 的生产级用法：默认线程池有什么坑？异常去哪了？ThreadLocal 上下文怎么跨线程传？](#q96)（📅2026-12-11 ⭐4）
 
 ### JVM（内存模型/GC/类加载/JIT）
 - [Q16. 对象一定分配在堆上吗？讲讲逃逸分析、标量替换和 TLAB](#q16)（📅2026-10-28 ⭐4）
@@ -5865,3 +5868,248 @@ graph LR
 2. **"线程池饥饿死锁给个具体例子？"**——单线程池提交父任务，父任务内部再向**同一个池**提交子任务并 `Future.get()` 等待：父任务占住唯一线程挂起等子任务，子任务永远在队列里排不上——无锁环、findDeadlockedThreads 查不出、jstack 只显示一个线程 WAITING 在 get。**解法：不同层级的任务用不同的池（隔离），或改用 CompletableFuture 组合而非阻塞等待，或 ForkJoinPool 的 ManagedBlocker**。能主动说出"这也是为什么阿里规约禁止用 Executors.newFixedThreadPool 处理有父子依赖的任务流"是加分项。
 
 ---
+
+<a id="q94"></a>
+
+### Q94. 讲讲 refresh()：Spring 容器启动的 12 步主流程里，Bean 到底是在哪一步被创建的？（🏷Spring 📅2026-12-11 ⭐难度5）
+
+**「考察点」** 不是背 12 个方法名，而是能否说清三件大事各自发生在哪一步：**BeanDefinition 的膨胀（第 5 步）、BPP 就位（第 6 步）、单例预实例化（第 11 步）**——以及为什么必须是这个顺序。
+
+**「参考答案」**
+
+**基础答案：** `AbstractApplicationContext.refresh()` 是 Spring 容器启动的唯一入口（模板方法模式：骨架固定在父类，每一步留 protected 钩子给子类覆写）。12 步按职责分四段：
+
+| 段 | 步骤 | 干什么 |
+|---|---|---|
+| 准备 | 1 prepareRefresh / 2 obtainFreshBeanFactory / 3 prepareBeanFactory / 4 postProcessBeanFactory | 建 BeanFactory、注册 BeanDefinition、注入类加载器和 SpEL 解析器等内置 BPP |
+| 改图纸 | **5 invokeBeanFactoryPostProcessors** | 执行所有 BFPP：**配置类解析、@ComponentScan 包扫描、@Import 导入、${} 占位符替换**——BeanDefinition 数量在这一步暴涨 |
+| 装机器 | **6 registerBeanPostProcessors** | 实例化并排序所有 BPP（AOP 的 `AnnotationAwareAspectJAutoProxyCreator`、@Autowired 的 `AutowiredAnnotationBeanPostProcessor`、@PostConstruct 的 `CommonAnnotationBeanPostProcessor` 都在此就位） |
+| 造零件 | 7-10 事件/国际化基建 → **11 finishBeanFactoryInitialization** → 12 finishRefresh | **预实例化所有非懒加载单例**（getBean 全量走一遍），最后发布 `ContextRefreshedEvent` |
+
+一句话记忆：**5 画图纸、6 装机器、11 造零件、12 鸣炮开工**。
+
+**深入原理（为什么顺序不可换）：**
+
+1. **BFPP 必须在 BPP 之前（5 在 6 前）**：BFPP 的产出是 BeanDefinition——包括 BPP 自己的定义（你写的 `@Bean MyBPP` 要先被配置类解析器"发现"）。反过来，BFPP 阶段创建的少数 Bean（比如 `ConfigurationClassPostProcessor` 自己）**享受不到完整的 BPP 处理**，Spring 会打出那条著名警告 `Bean 'xxx' is not eligible for getting processed by all BeanPostProcessors`——我实测复现（见下）。这不是 bug，是"先有图纸后有机器"的时序必然。
+2. **单例预实例化必须在最后（11 在 6 后）**：`preInstantiateSingletons()` 对每个 BeanDefinition 调 getBean，走完整生命周期（实例化→属性填充→Aware→BPP before-init→@PostConstruct→afterPropertiesSet→initMethod→BPP after-init【AOP 代理在此偷梁换柱】→入单例池）。如果 BPP 没先就位，业务 Bean 的 @Autowired 不会注入、AOP 不会代理——**所以第 6 步"装机器"必须赶在第 11 步"造零件"之前**。
+3. **@Lazy 的真相**：懒加载 Bean 在第 11 步被**跳过**（只注册定义不实例化），首次 getBean 才创建；但 Spring 会给它注入一个**懒解析代理**占位，所以别的 Bean @Autowired 它时不会提前触发实例化。
+4. **子类钩子的位置**：第 4 步 `postProcessBeanFactory`（Web 上下文在此注册 request/session scope）、第 9 步 `onRefresh`（**Spring Boot 的 ServletWebServerApplicationContext 在此创建内嵌 Tomcat**——注意是"创建并启动 Tomcat"但还没开始接流量，等第 12 步容器就绪后才开放端口，这就是 Boot 应用"启动完成才能访问"的时序来源）。
+
+**实测验证**（Spring 6.1.14 + JDK 17，继承 `AnnotationConfigApplicationContext` 覆写全部 12 个 protected 钩子打日志，真实输出）：
+
+```text
+refresh() 步骤01: prepareRefresh —— 记录启动时间/校验必需属性/设置 active 标志
+refresh() 步骤02: obtainFreshBeanFactory —— 创建/刷新 BeanFactory, 载入 BeanDefinition
+refresh() 步骤03: prepareBeanFactory —— 注入类加载器/SpEL解析器/内置 BPP, 注册内置单例
+refresh() 步骤04: postProcessBeanFactory —— 子类钩子(Web上下文在此注册 request/session scope)
+refresh() 步骤05: invokeBeanFactoryPostProcessors —— 执行 BFPP(★Bean定义在这里膨胀)
+refresh() 步骤06: registerBeanPostProcessors —— 实例化并排序所有 BPP(★AOP自动代理器在此就位)
+refresh() 步骤07: initMessageSource —— 国际化
+refresh() 步骤08: initApplicationEventMulticaster —— 事件广播器
+refresh() 步骤09: onRefresh —— 子类钩子(★Boot 在此创建内嵌 Tomcat)
+refresh() 步骤10: registerListeners —— 注册 ApplicationListener + 补发早期事件
+refresh() 步骤11: finishBeanFactoryInitialization —— 预实例化所有非懒加载单例(★业务bean在此创建)
+   >>> 非懒加载 bean 工厂方法被执行          ← eagerOne 在第11步创建
+refresh() 步骤12: finishRefresh —— 清缓存/初始化 LifecycleProcessor/发布 ContextRefreshedEvent
+refresh 完成后: containsSingleton(lazyOne)=false   ← 懒加载的没创建
+首次 getBean(lazyOne) 触发实例化 >>> 懒加载 bean 工厂方法被执行
+再次 containsSingleton(lazyOne)=true
+```
+
+另一个实测彩蛋：把 `MyBPP` 的 @Bean 方法写成**非 static**，Spring 立刻给出真实警告——这就是"BFPP/BPP 提前创建导致错过处理"的现场证据（与 Q19 追问陷阱互证）：
+
+```text
+WARNING: Bean 'demoRefresh.AppConfig' ... is not eligible for getting processed by all BeanPostProcessors
+(for example: not eligible for auto-proxying). The currently created BeanPostProcessor [myBPP] is declared
+through a non-static factory method on that class; consider declaring it as static instead.
+```
+
+单 Bean 生命周期钩子的完整顺序（同一实测里抓到的真实输出，与 Q19 呼应）：
+
+```text
+[PayService] 实例化(工厂方法执行) → setBeanName → [BPP] before-init → @PostConstruct
+→ afterPropertiesSet → customInit(@Bean initMethod) → [BPP] after-init → ... → close 时 destroy 回调
+```
+
+```mermaid
+graph TD
+    A[refresh 开始] --> B[1-4 准备: 建 BeanFactory 注册定义]
+    B --> C[5 BFPP: 配置类解析/包扫描/@Import<br/>★ BeanDefinition 膨胀]
+    C --> D[6 注册 BPP: AOP代理器/Autowired处理器就位]
+    D --> E[7-10 事件/国际化/Web容器 基建]
+    E --> F[11 预实例化全部非懒加载单例<br/>★ 业务 Bean 在这里诞生+被代理]
+    F --> G[12 finishRefresh: 发布 ContextRefreshedEvent]
+    G --> H[容器就绪, @Lazy Bean 等首次 getBean]
+```
+
+**「追问陷阱」**
+
+1. **"BeanFactory 和 ApplicationContext 的区别，用 refresh() 解释？"**——BeanFactory 只有"getBean 时才创建"的惰性能力；ApplicationContext 的增值正是在 refresh() 骨架里叠出来的：第 3 步注册环境/SpEL/国际化等内置 BPP，第 7-8、10、12 步把事件广播、国际化、Lifecycle 管理装进去，第 11 步把"惰性容器"变成"启动即预热"。能落到具体步骤而非背概念即为过关。
+2. **"refresh() 中途抛异常会怎样？能重试吗？"**——catch 块里调 `destroyBeans()` + `cancelRefresh(ex)`：已创建的单例走 destroy 回调、active 标志置 false，之后任何 getBean 都抛 `IllegalStateException: has not been refreshed yet`（我实测时把 close 放错位置正好撞到这条异常）。**同一个 context 实例不能二次 refresh**——`obtainFreshBeanFactory` 会新建 BeanFactory，但 Spring Boot 的失败处理哲学是直接 fail-fast 退出进程，而不是带病运行。
+
+<a id="q95"></a>
+
+### Q95. @EnableAsync / @EnableCaching / @EnableTransactionManagement 是怎么"生效"的？手写一个 @EnableXxx 需要哪几种零件？（🏷Spring 📅2026-12-11 ⭐难度4）
+
+**「考察点」** 是否理解 Spring 的"@Enable 编程模型"本质 = `@Import` + 三种导入形态；以及能否说清 Registrar / ImportSelector / 普通配置类的能力边界。Q3 讲了 Boot 自动装配用哪个，本题讲机制本体。
+
+**「参考答案」**
+
+**基础答案：** 所有 `@EnableXxx` 注解的定义都长一个样——元注解里挂一个 `@Import(SomeClass.class)`。`@Import` 支持三种"货物"，能力从弱到强：
+
+| 导入形态 | 接口/类型 | 能力 | 典型用户 |
+|---|---|---|---|
+| 普通 @Configuration 类 | 无需接口 | 把这个配置类连同它的 @Bean 一起注册 | `@EnableTransactionManagement` 导入 `ProxyTransactionManagementConfiguration` |
+| **ImportSelector** | `String[] selectImports(AnnotationMetadata)` | **返回类名数组**，可按注解属性动态决定导入谁 | `@EnableAsync` → `AsyncConfigurationSelector`；Boot 的 `AutoConfigurationImportSelector` |
+| **ImportBeanDefinitionRegistrar** | `void registerBeanDefinitions(AnnotationMetadata, BeanDefinitionRegistry)` | **拿到 registry 手动注册任意 BeanDefinition**（含编程式构造的、非类扫描来的） | MyBatis 的 `MapperScannerRegistrar`（把接口"变成"Bean）、`@EnableAspectJAutoProxy` |
+
+一句话：**Selector 只能"报名"（返回已有类名），Registrar 能"造人"（凭空写 BeanDefinition）**。需要把接口/泛型信息编程式转成 Bean 定义时（MyBatis Mapper 扫描是标准案例），只能用 Registrar。
+
+**深入原理：**
+
+1. **回调时机与 `AnnotationMetadata`**：两种导入都由 `ConfigurationClassPostProcessor`（BFPP，refresh 第 5 步）在**解析配置类阶段**回调，此时**还没有任何业务 Bean 实例**——这决定了 Registrar 里不能 `getBean`，只能操作定义。传入的 `AnnotationMetadata` 是标注了 @EnableXxx 的那个配置类的元数据，可以 `getAnnotationAttributes("com.xxx.EnableGreeter")` 读到注解属性——**这就是 @EnableXxx 注解属性能影响装配的通道**（如 `@EnableAsync(mode = AdviceMode.ASPECTJ)` 被 Selector 读出来选不同配置类）。
+2. **`@EnableAsync` 的完整链路**（我实测抓到的容器内真实 Bean）：`@EnableAsync` → `@Import(AsyncConfigurationSelector.class)` → Selector 返回 `ProxyAsyncConfiguration` → 它 `@Import(AsyncManagementConfigurationSelector)` 再注册出**核心那个 BPP：`AsyncAnnotationBeanPostProcessor`**。真正干活的是这个 BPP：在 `postProcessAfterInitialization` 里扫描 Bean 的方法有没有 @Async，有就用 `ProxyFactory` 包一层代理，拦截器是 `AsyncExecutionInterceptor`。实测容器里的相关 Bean：
+
+```text
+[EnableAsync] 注册的内部 bean:
+   - internalConfigurationAnnotationProcessor -> ConfigurationClassPostProcessor
+   - internalAutowiredAnnotationProcessor       -> AutowiredAnnotationBeanPostProcessor
+   - ProxyAsyncConfiguration
+   - internalAsyncAnnotationProcessor           -> AsyncAnnotationBeanPostProcessor   ← 真正干活的
+```
+
+   **@EnableCaching（→ `ProxyCachingConfiguration` → `InfrastructureAdvisorAutoProxyCreator`）、@EnableTransactionManagement（→ `ProxyTransactionManagementConfiguration` → `BeanFactoryTransactionAttributeSourceAdvisor`）结构完全同构**：@Enable 注解只是"开关"，开关背后统一是"注册一个 BPP/自动代理器 + 一个 Advisor"。理解了一个就理解了整个 Spring 声明式编程模型。
+3. **为什么 @EnableXxx 要放在 @Configuration 类上而不是随便的类上？** 因为只有配置类才会被 `ConfigurationClassParser` 解析 @Import；放在 @Component 上其实也能工作（Lite 模式配置类也走解析），但放在启动类/配置类是约定。
+4. **Registrar 的"凭空造 Bean"**（MyBatis Mapper 的原理骨架）：`ClassPathMapperScanner` 扫到接口 `UserMapper` 后，把 BeanDefinition 的 **beanClass 改成 `MapperFactoryBean`**、构造参数设为接口 Class——于是"接口能被 @Autowired"靠的是 FactoryBean（见 Q40）。这个操作只有 Registrar 做得到，Selector 返回不了"不存在的类"。
+
+**手写实测**（Spring 6.1.14，自己写一对 `@EnableGreeter`（Registrar 形态）+ `@EnableTimeService`（Selector 形态），业务类**完全没有 @Component 注解**，真实输出）：
+
+```java
+@Retention(RUNTIME) @Target(TYPE) @Import(GreeterRegistrar.class)
+public @interface EnableGreeter {}
+
+public static class GreeterRegistrar implements ImportBeanDefinitionRegistrar {
+    public void registerBeanDefinitions(AnnotationMetadata meta, BeanDefinitionRegistry registry) {
+        System.out.println("[Registrar] 被回调, 注解元数据类=" + meta.getClassName());
+        registry.registerBeanDefinition("greeterService", new RootBeanDefinition(GreeterService.class));
+    }
+}
+
+@Retention(RUNTIME) @Target(TYPE) @Import(TimeSelector.class)
+public @interface EnableTimeService {}
+
+public static class TimeSelector implements ImportSelector {
+    public String[] selectImports(AnnotationMetadata meta) {
+        System.out.println("[Selector] 被回调");
+        return new String[]{ TimeService.class.getName() };   // 只能返回类名
+    }
+}
+
+@Configuration @EnableGreeter @EnableTimeService static class AppConfig {}
+```
+
+```text
+[Selector] selectImports 被回调
+[Registrar] registerBeanDefinitions 被回调, 注解元数据类=DemoImport$AppConfig
+[容器] containsBean("greeterService") = true
+[容器] getBean(GreeterService).hi() = hello from registrar
+[容器] getBean(TimeService).now()   = hello from selector
+[容器] 全部非基础设施 bean: [demoImport.AppConfig, DemoImport$TimeService, greeterService]
+```
+
+两个细节值得在面试里点出来：① **Selector 的 bean 名是全限定类名**（`DemoImport$TimeService`），Registrar 注册的名字由你自己定（`greeterService`）——命名权差异反映了抽象层级；② 回调顺序上 Selector 先于 Registrar 打印，因为 `ConfigurationClassParser` 先把所有 ImportSelector 收集处理完，Registrar 统一留到 `loadBeanDefinitions` 阶段（**所以 Registrar 里能看到 Selector 导入的结果，反之不行**）。
+
+```mermaid
+graph LR
+    E["@EnableXxx 注解"] --> I["@Import(?)"]
+    I -->|普通配置类| C1["直接注册该配置类 + 其 @Bean"]
+    I -->|ImportSelector| C2["selectImports 返回类名数组<br/>→ 按名注册(可条件化)"]
+    I -->|ImportBeanDefinitionRegistrar| C3["拿到 registry 手动写 BeanDefinition<br/>→ 可把接口造成 FactoryBean"]
+    C1 --> R["refresh 第5步 ConfigurationClassPostProcessor 统一处理"]
+    C2 --> R
+    C3 --> R
+```
+
+**「追问陷阱」**
+
+1. **"ImportSelector 和 DeferredImportSelector 差别？为什么 Boot 自动配置必须用后者？"**——普通 Selector 在解析当前配置类时**立即**处理；`DeferredImportSelector` 被收集起来，**等所有用户配置类解析完再统一执行**（且按 `@AutoConfiguration` 的 order 排序、支持分组）。Boot 必须用它，否则 `@ConditionalOnMissingBean` 会在用户 Bean 还没注册时就判断，"用户优先"的退让机制直接失效（Q3 已提，此处补机制名）。追问延伸："DeferredImportSelector 能做 Registrar 那种编程式注册吗？"——不能直接，但它的 `Group` 接口可以聚合处理，Boot 用它做自动配置类的批量条件评估缓存。
+2. **"@EnableAsync 加了但 @Async 不生效，你怎么排查？"**——按链路逐层查：① Bean 是不是容器管理的（手工 new 的对象注解 100% 失效，我实测：三个方法全在 main 线程）；② 是不是同类内部调用（this 调用绕过代理，见 Q20/Q96）；③ 方法可见性（private 一律失效；protected 在 CGLIB 代理下**实测能异步**，但 JDK 代理下不在接口上就等于失效——这个"看代理类型"的细节多数人答不全）；④ 有没有被别的 BPP 抢先代理/或者 Bean 在 BFPP 阶段提前创建导致错过 `AsyncAnnotationBeanPostProcessor`（对应那条 not eligible 警告）。
+
+<a id="q96"></a>
+
+### Q96. @Async 的生产级用法：默认线程池有什么坑？异常去哪了？ThreadLocal 上下文怎么跨线程传？（🏷Spring 📅2026-12-11 ⭐难度4）
+
+**「考察点」** Q20 讲了"同类调用切面失效"的代理原理，本题考 @Async 的**运维侧**：executor 选型、SimpleAsyncTaskExecutor 的隐患、void 方法异常黑洞、TaskDecorator 上下文传递——全是真实生产事故点。
+
+**「参考答案」**
+
+**基础答案：** `@EnableAsync` 开启后，标注 `@Async` 的方法被 BPP 包成代理，调用被转发到线程池执行。默认线程池的查找顺序：**容器中唯一的 `TaskExecutor` Bean → 名为 `taskExecutor` 的 Executor Bean → 都没有则回退 `SimpleAsyncTaskExecutor`**。Spring Boot 环境自动配好 `applicationTaskExecutor`（ThreadPoolTaskExecutor，core=8）；**纯 Spring 环境什么都没配时回退到 SimpleAsyncTaskExecutor——它名字里有 pool 的错觉，实际每个任务新开一个线程、完全不复用**，高并发下等于无限建线程，是经典的隐形 OOM 源——所以"生产必须显式配置线程池"是铁律，别赌默认值。
+
+**深入原理（四个生产坑，全部实测）：**
+
+1. **默认回退 SimpleAsyncTaskExecutor 的真面目**。不配任何 executor，连发 20 个 @Async 任务，实测：
+
+```text
+[无 executor 配置] 20 个任务用了 20 个不同线程
+[SimpleAsyncTaskExecutor-1, ..., SimpleAsyncTaskExecutor-20]   ← 每任务一线程, 零复用
+```
+
+   同时容器日志里有一行 INFO 常被忽略：`No task executor bean found for async processing`。**配了自定义池后 20 个任务只在 2 个 core 线程上跑**（`pool-1/pool-2`），对照鲜明。另一个隐蔽坑：**容器里有两个 TaskExecutor 且都不叫 taskExecutor、也没标 @Primary 时，Spring 不猜、直接又回退 SimpleAsyncTaskExecutor**，实测日志：
+
+```text
+INFO: More than one TaskExecutor bean found within the context, and none is named 'taskExecutor'.
+      Mark one of them as primary or name it 'taskExecutor' ...: [execA, execB]
+日志 = [a@SimpleAsyncTaskExecutor-1, b@B-1]   ← 没指定名字的 @Async 悄悄掉出了线程池
+```
+
+   多池共存的正确姿势是**显式指定**：`@Async("execB")`，实测 b 方法稳定落在 `B-1` 线程。
+
+2. **void 方法的异常黑洞**。@Async 方法的异常没人 try-catch（调用方早返回了），Spring 的处理分两路：**返回 Future/CompletableFuture 的**，异常被塞进 future，`get()` 时以 `ExecutionException` 抛出（实测：`[Future] 异常通过 ExecutionException 传回调用方`）；**返回 void 的**，交给 `AsyncUncaughtExceptionHandler`——默认实现 `SimpleAsyncUncaughtExceptionHandler` 只是打一行 SEVERE 日志，**如果日志配置把这个包降了级，异常就无声消失**。生产必须自定义 handler 接告警，实测：
+
+```java
+@Configuration @EnableAsync
+static class Cfg implements AsyncConfigurer {
+    @Override public AsyncUncaughtExceptionHandler getAsyncUncaughtExceptionHandler() {
+        return (ex, method, params) -> alertService.send("异步方法异常: " + method.getName(), ex);
+    }
+}
+// 实测输出: [Handler] 捕获到异步异常: method=boom, ex=异步void方法炸了
+```
+
+3. **ThreadLocal 上下文（traceId、登录用户）不会自动过线程**。@Async 切换线程后，MDC/ThreadLocal 全部丢失（Q79 的线程池串数据问题在这里反向出现：不是"串"，是"丢"）。解法是 `TaskDecorator`：**装饰发生在提交侧线程**，可以捕获提交时刻的上下文，再在 run 前后 set/clear。实测：
+
+```java
+e.setTaskDecorator(runnable -> {
+    String captured = TRACE.get();          // 在调用者线程执行 → 读得到
+    return () -> {
+        String old = TRACE.get();
+        TRACE.set(captured);
+        try { runnable.run(); } finally { TRACE.set(old); }   // 必须还原, 防止池线程串数据
+    };
+});
+// 实测: 主线程 TRACE.set("trace-abc-123") 后调 @Async 方法
+// 输出: [上下文] [子线程读到 traceId=trace-abc-123]
+```
+
+   注意 finally 还原不是可选项——池线程复用，不清理就是下一个任务的脏数据（Q79 的事故剧本）。
+4. **代理形态决定注解生效边界**（承接 Q95 追问，实测数据）：手工 `new` 的对象 @Async **100% 失效**（public/protected/private 三个方法全在 main 线程执行）；容器管理的 Bean，CGLIB 代理下 public 和 protected 都能异步（子类可覆写 protected），**private 永远失效**（CGLIB 无法覆写）；JDK 动态代理下只有**接口上声明的方法**能被拦截，且代理对象强转实现类直接 `ClassCastException`（实测：`jdk.proxy2.$Proxy18 cannot be cast to DemoAsyncVis3$SvcWithIface`）。
+
+**返回值选型的工程建议**：需要感知完成/异常 → 返回 `CompletableFuture`（可组合、异常显式）；纯"发射后不管"的日志、通知类 → void 可以，但必须配好 uncaught handler；需要限流背压 → 不要用 @Async 无界队列，改显式 `ThreadPoolTaskExecutor` + 有界队列 + `CallerRunsPolicy`（Q37 的拒绝策略知识在此复用）。
+
+```mermaid
+graph TD
+    A["调用 @Async 方法"] --> B["代理拦截 AsyncExecutionInterceptor"]
+    B --> C{"找 executor"}
+    C -->|"@Async 指定名字"| D["对应池"]
+    C -->|"唯一 TaskExecutor / 名为 taskExecutor"| E["该池"]
+    C -->|"找不到 or 多个无主"| F["⚠️ SimpleAsyncTaskExecutor<br/>每任务新线程, 生产隐患"]
+    D --> G{"方法抛异常?"}
+    E --> G
+    G -->|"返回 Future"| H["塞进 future, get() 时抛 ExecutionException"]
+    G -->|"返回 void"| I["AsyncUncaughtExceptionHandler<br/>默认只打日志 → 生产要接告警"]
+```
+
+**「追问陷阱」**
+
+1. **"@Async 方法里再调 @Async 方法会怎样？和 @Transactional 嵌套有什么本质区别？"**——同类内部调用直接 this 调用，内层 @Async **失效**（同步执行在外层异步线程里），和 Q20 的 AOP 失效同源。但有个更阴的追问：**两个不同的 @Async Bean 互相调用且共享一个小线程池，外层方法 `future.get()` 等内层**——内层任务在队列里排队，外层占着池线程傻等，池被占满就是**线程池饥饿死锁**（Q93 追问 2 的 Spring 版）。解法相同：分层用池隔离，或 CompletableFuture 组合不阻塞。
+2. **"为什么 Spring Boot 的默认 applicationTaskExecutor 队列是无界的（Integer.MAX_VALUE）？这合理吗？"**——Boot 的 `ThreadPoolTaskExecutor` 默认 core=8、max=Integer.MAX_VALUE、queueCapacity=Integer.MAX_VALUE，但**队列无界意味着 max 永远用不上**（Q37 的"先入队再扩容"顺序），8 个 core 线程 + 无限堆积，任务洪峰时延迟飙升、内存吃紧却不拒绝。这是"默认值保功能可用"与"生产要保稳定"的取舍——面试标准答案：生产覆写 `spring.task.execution.pool.*`，设置有界队列 + 明确拒绝策略 + 池监控（activeCount/queueSize 接告警）。能主动指出"queueCapacity 无界时 maximumPoolSize 形同虚设"即为满分信号。
