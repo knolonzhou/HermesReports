@@ -4,6 +4,7 @@
 
 | 日期 | 论文 | Venue / 来源 | 关键词 |
 |---|---|---|---|
+| 2026-12-11 | [SkillHarm: Lifecycle-Aware Skill-Based Attacks via Automated Construction](2026-12-11-skillharm-lifecycle-skill-attacks.md) | **EMNLP 2026 主会 · Outstanding Paper Award** · 开源项目+论文对照（OSU-NLP-Group/SkillHarm）· OSU+Amazon AGI+斯坦福 | Agent skill 投毒、自变异跨会话攻击、12类风险分类学、AutoSkillHarm 自动造毒、cASR 潜在脆弱性 |
 | 2026-12-10 | [Speak Early, Commit Late: An Anchor-Producer Architecture for Thinking While Speaking in a Full-Duplex Voice Model](2026-12-10-sophon-realtime-v2-speak-early-commit-late.md) | arXiv 2612.12517 · HF Daily Papers 12-09 热榜（50 赞）· 开源项目+论文对照（adventists-ai/sophon-realtime，Apache-2.0）· Adventists AI+浙大+弗吉尼亚大学+悉尼大学 | 全双工语音模型、主播-EP 架构、承诺策略、pacing 节奏控制、边说边想、改口率 |
 | 2026-12-09 | [DejaVuBench: Do Agents Learn from Experience over Ultra-Long Horizons?](2026-12-09-dejavubench-agentic-memory-reality-check.md) | arXiv 2612.10884 · HF Daily Papers 12-06 第 3（18 票）· NVIDIA+EPFL | Agent 记忆基准、超长任务流、种子方差、Mem0/File store/ICL 对比、记忆审计、验证反馈 > 记忆 |
 | 2026-12-08 | [MiniMax Sparse Attention 2: Hardware-Efficient Long-Context Modeling at Frontier Scale](2026-12-08-msa2-hardware-co-designed-sparse-attention.md) | arXiv 2612.07395 · HF Daily Papers 12-07 热榜 · 开源项目（MiniMax-AI/MFlashKV，MIT）· MiniMax+北大+浙大+清华 | 稀疏注意力、硬件协同设计、共享KV MQA、两层前瞻、KV缓存SSD卸载、FP8、MiniMax-M4 2.74T |
