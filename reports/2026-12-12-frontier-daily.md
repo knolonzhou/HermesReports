@@ -173,7 +173,7 @@ flowchart TD
 [InfoQ](https://www.infoq.com/news/2026/12/linkedin-kubernetes-bare-metal/)（12-10）：规模参照系——一般云厂商单集群上限约 6.5 千节点，LinkedIn 把 K8s 铺到 **50 万台**物理机（不用云、不用虚拟机）。对 JVM 服务的影响：裸金属上没有虚拟化层兜底，容器化 Java 服务的资源画像（CPU 配额、堆大小 vs 宿主机内存）必须自己算准，这也是"Java 上云原生"话题里最硬核的生产样本。
 
 **Inside Java：JDK 28 进入 rampdown 后的社区节奏**
-本周 Inside Java 连发两期 [Quality Outreach heads-up](https://inside.java/2026-12-09/quality-heads-up/)：JDK 28 特性冻结、值类（value class）预览进入收尾，同时**砍掉了原语模式匹配预览**（primitive patterns，12-08 那期）——该特性设计未收敛，推迟再议。给库维护者的信号：JDK 28 EA 构建已可测，值类相关 API（如 `@ImplicitlyConstructible`）是这轮适配重点。注：站内文章页今天访问持续 404（GitHub Pages 缓存问题），链接为 RSS 原文地址。
+本周 Inside Java 连发两期 [Quality Outreach heads-up](https://inside.java/2026/12/09/quality-heads-up/)：JDK 28 特性冻结、值类（value class）预览进入收尾，同时**砍掉了原语模式匹配预览**（primitive patterns，12-08 那期）——该特性设计未收敛，推迟再议。给库维护者的信号：JDK 28 EA 构建已可测，值类相关 API（如 `@ImplicitlyConstructible`）是这轮适配重点。
 
 ## 📋 今日其余动态（速览清单）
 
