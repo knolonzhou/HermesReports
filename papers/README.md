@@ -4,6 +4,7 @@
 
 | 日期 | 论文 | Venue / 来源 | 关键词 |
 |---|---|---|---|
+| 2026-12-12 | [Can Coding Agents Build Search Engines? (Search-Engine Bench)](2026-12-12-search-engine-bench-coding-agents.md) | arXiv 2612.16984 · HF Daily Papers 12-11 热榜（29 赞）· 开源项目+论文对照（VectorSpaceLab/Search-Engine-Bench，Apache-2.0）· BAAI+中科大+斯坦福 | 搜索引擎工程基准、47 任务两阶段隔离评测、质量-延迟门控打分、越狱判官、四大失败模式 B1-B4、658 runs |
 | 2026-12-11 | [SkillHarm: Lifecycle-Aware Skill-Based Attacks via Automated Construction](2026-12-11-skillharm-lifecycle-skill-attacks.md) | **EMNLP 2026 主会 · Outstanding Paper Award** · 开源项目+论文对照（OSU-NLP-Group/SkillHarm）· OSU+Amazon AGI+斯坦福 | Agent skill 投毒、自变异跨会话攻击、12类风险分类学、AutoSkillHarm 自动造毒、cASR 潜在脆弱性 |
 | 2026-12-10 | [Speak Early, Commit Late: An Anchor-Producer Architecture for Thinking While Speaking in a Full-Duplex Voice Model](2026-12-10-sophon-realtime-v2-speak-early-commit-late.md) | arXiv 2612.12517 · HF Daily Papers 12-09 热榜（50 赞）· 开源项目+论文对照（adventists-ai/sophon-realtime，Apache-2.0）· Adventists AI+浙大+弗吉尼亚大学+悉尼大学 | 全双工语音模型、主播-EP 架构、承诺策略、pacing 节奏控制、边说边想、改口率 |
 | 2026-12-09 | [DejaVuBench: Do Agents Learn from Experience over Ultra-Long Horizons?](2026-12-09-dejavubench-agentic-memory-reality-check.md) | arXiv 2612.10884 · HF Daily Papers 12-06 第 3（18 票）· NVIDIA+EPFL | Agent 记忆基准、超长任务流、种子方差、Mem0/File store/ICL 对比、记忆审计、验证反馈 > 记忆 |
