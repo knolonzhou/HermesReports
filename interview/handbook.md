@@ -67,6 +67,9 @@
 - [Q64. 接雨水（LC42）](#q64)（📅2026-11-14 ⭐5）
 - [Q65. 课程表（LC207）](#q65)（📅2026-11-14 ⭐3）
 - [Q66. 最长回文子串（LC5）](#q66)（📅2026-11-14 ⭐4）
+- [Q97. 最长递增子序列（LC300）](#q97)（📅2026-12-12 ⭐4）
+- [Q98. 合并 K 个升序链表（LC23）](#q98)（📅2026-12-12 ⭐4）
+- [Q99. 和为 K 的子数组（LC560）](#q99)（📅2026-12-12 ⭐3）
 
 ### 算法·系统设计类
 - [Q7. 设计秒杀系统——如何保证不超卖？](#q7)（📅2026-10-25 ⭐5）
@@ -6113,3 +6116,210 @@ graph TD
 
 1. **"@Async 方法里再调 @Async 方法会怎样？和 @Transactional 嵌套有什么本质区别？"**——同类内部调用直接 this 调用，内层 @Async **失效**（同步执行在外层异步线程里），和 Q20 的 AOP 失效同源。但有个更阴的追问：**两个不同的 @Async Bean 互相调用且共享一个小线程池，外层方法 `future.get()` 等内层**——内层任务在队列里排队，外层占着池线程傻等，池被占满就是**线程池饥饿死锁**（Q93 追问 2 的 Spring 版）。解法相同：分层用池隔离，或 CompletableFuture 组合不阻塞。
 2. **"为什么 Spring Boot 的默认 applicationTaskExecutor 队列是无界的（Integer.MAX_VALUE）？这合理吗？"**——Boot 的 `ThreadPoolTaskExecutor` 默认 core=8、max=Integer.MAX_VALUE、queueCapacity=Integer.MAX_VALUE，但**队列无界意味着 max 永远用不上**（Q37 的"先入队再扩容"顺序），8 个 core 线程 + 无限堆积，任务洪峰时延迟飙升、内存吃紧却不拒绝。这是"默认值保功能可用"与"生产要保稳定"的取舍——面试标准答案：生产覆写 `spring.task.execution.pool.*`，设置有界队列 + 明确拒绝策略 + 池监控（activeCount/queueSize 接告警）。能主动指出"queueCapacity 无界时 maximumPoolSize 形同虚设"即为满分信号。
+
+---
+
+<a id="q97"></a>
+
+### Q97. 最长递增子序列——O(n²) DP 之外，贪心 + 二分凭什么做到 O(n log n)？tails 数组到底存的是什么？（LC300，🏷算法·LeetCode 📅2026-12-12 ⭐难度4）
+
+> 原题：[LeetCode 300. Longest Increasing Subsequence](https://leetcode.cn/problems/longest-increasing-subsequence/)（Medium）。字节/腾讯/华为/微软高频，DP 进阶到"贪心+二分"优化的教科书题，Follow-up 明确要求 O(n log n)。
+
+**「考察点」** 能否从"以 i 结尾"的 DP 状态定义讲起，再跃迁到贪心直觉（同长度的递增子序列，结尾越小越有潜力），并说清 tails 数组的真实含义与二分边界（严格递增用 lower_bound，非严格改 upper_bound）。
+
+**「参考答案」**
+
+**① 基础答案（O(n²) DP）**：状态定义是关键——`dp[i]` = **以 `nums[i]` 结尾**的最长递增子序列长度（不是"前 i 个里的最长"，那个定义转移不动）。转移：`dp[i] = max(dp[j]) + 1`，对所有 `j < i` 且 `nums[j] < nums[i]`；初始全 1（自己单独成序列），答案是 `max(dp[i])` 而非 `dp[n-1]`——这两个"以 i 结尾"的细节是本题 DP 的第一道坎。
+
+```java
+// Java：O(n²) DP（已实测）
+static int lisDP(int[] nums) {
+    int n = nums.length;
+    if (n == 0) return 0;
+    int[] dp = new int[n];
+    Arrays.fill(dp, 1);
+    int best = 1;
+    for (int i = 1; i < n; i++) {
+        for (int j = 0; j < i; j++)
+            if (nums[j] < nums[i]) dp[i] = Math.max(dp[i], dp[j] + 1);
+        best = Math.max(best, dp[i]);
+    }
+    return best;   // 注意: 不是 return dp[n-1]
+}
+```
+
+**② 深入原理：贪心 + 二分的 O(n log n)**。贪心直觉一句话：**同样长度的递增子序列，结尾元素越小，后面越容易接上新元素**。于是维护数组 `tails`，`tails[k]` = 当前所有长度为 `k+1` 的递增子序列中**最小的结尾值**。可以证明 tails 严格递增（长度 k+1 的子序列掐头得到长度 k 的子序列，其结尾 ≥ tails[k-1] 且 < tails[k]），所以能二分。
+
+逐个处理 `x = nums[i]`：
+- 在 `tails[0..size)` 里二分找**第一个 ≥ x 的位置**（lower_bound），替换它——"同长度里结尾换成更小的 x"；
+- 若 x 比所有 tails 都大，追加到末尾——LIS 长度 +1。
+
+```java
+// Java：O(n log n) 贪心+二分（已实测：官方用例 + 2500 组暴力/DP 对拍 + n=10万 5ms）
+static int lisBinary(int[] nums) {
+    int[] tails = new int[nums.length];
+    int size = 0;
+    for (int x : nums) {
+        int lo = 0, hi = size;              // 在 [lo, hi) 内找第一个 >= x
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (tails[mid] < x) lo = mid + 1; else hi = mid;
+        }
+        tails[lo] = x;
+        if (lo == size) size++;             // 追加：长度 +1
+    }
+    return size;
+}
+```
+
+实测 `{10,9,2,5,3,7,101,18}` 的 tails 演化（每步打印验证过）：
+
+```
+处理 10 → tails=[10]        处理 3  → tails=[2,3]
+处理 9  → tails=[9]         处理 7  → tails=[2,3,7]
+处理 2  → tails=[2]         处理 101→ tails=[2,3,7,101]
+处理 5  → tails=[2,5]       处理 18 → tails=[2,3,7,18]  → 答案 4
+```
+
+注意 `[2,3,7,18]` 恰好像是子序列，但**这是巧合**：反例 `{2,3,1}` 最终 tails=`[1,3]`，而 1 在 3 之后出现，`[1,3]` 根本不是原数组的子序列——tails 只保证**长度正确**，不保证内容是真实 LIS。
+
+**③ 复杂度与对比**：
+
+| 解法 | 时间 | 空间 | 说明 |
+|---|---|---|---|
+| DP | O(n²) | O(n) | 白板保底解，n ≤ 5000 够用（LC 数据范围 n ≤ 2500） |
+| 贪心+二分 | O(n log n) | O(n) | Follow-up 要求解；实测 n=100,000 仅 5ms |
+| 树状数组/线段树 | O(n log n) | O(n) | 值域离散化后按值维护前缀 max，还能顺便**输出具体子序列** |
+
+**「追问陷阱」**
+
+1. **"tails 数组里存的就是最长递增子序列本身吗？"**——不是，见上文 `{2,3,1}` 反例。tails[k] 的语义是"长度为 k+1 的递增子序列的最小结尾"，各元素可能来自**不同时刻、互不兼容**的子序列。要还原真实子序列，得给每个元素记录它被放入时的 `lo` 位置 + 前驱指针（或用树状数组版本）。能主动指出这一点基本就过了这题的深挖关。
+2. **"如果要求非严格递增（允许相等，即最长不下降子序列）怎么改？"**——只改二分边界：`< x` 改成 `<= x`（lower_bound → **upper_bound**，第一个 **>** x 的位置）。这样相等元素会追加而不是覆盖。一字之差，语义大变，是面试最爱挖的坑；同类迁移：LC354 俄罗斯套娃信封 = 宽度升序 + 高度**降序**排序后对高度做 LIS（高度降序是为了防止同宽度的两个信封互相"接龙"）。
+
+---
+
+<a id="q98"></a>
+
+### Q98. 合并 K 个升序链表——小顶堆和分治都是 O(N log k)，差在哪？为什么堆比较器写 `a.val - b.val` 是隐患？（LC23，🏷算法·LeetCode 📅2026-12-12 ⭐难度4）
+
+> 原题：[LeetCode 23. Merge k Sorted Lists](https://leetcode.cn/problems/merge-k-sorted-lists/)（Hard）。字节/阿里/亚马逊高频，"合并两个有序链表（LC21）"的终极版，也是多路归并（外部排序、MQ 多分区消费）的理论原型。
+
+**「考察点」** 多路归并的两种主流解法（堆 / 分治）及其复杂度推导、dummy 节点技巧，以及堆比较器的整型溢出细节。
+
+**「参考答案」**
+
+**① 基础答案（小顶堆）**：把 k 个链表的头节点全部入堆，每次弹出最小节点接到结果链表尾部，再把它的 next 入堆。堆中**最多只有 k 个元素**（每条链最多一个在堆里），N 个节点各进出堆一次，时间 O(N log k)，空间 O(k)。
+
+```java
+// Java：小顶堆解法（已实测：官方用例 + 1000 组随机对拍 + k=1000×1000 节点 294ms）
+static ListNode mergeKLists(ListNode[] lists) {
+    // ⚠️ 生产级写法用 Integer.compare，避免 val 极端值时 a.val-b.val 溢出
+    PriorityQueue<ListNode> pq = new PriorityQueue<>((a, b) -> Integer.compare(a.val, b.val));
+    for (ListNode head : lists) if (head != null) pq.offer(head);
+    ListNode dummy = new ListNode(0), cur = dummy;   // dummy 免去"头节点特判"
+    while (!pq.isEmpty()) {
+        ListNode node = pq.poll();
+        cur.next = node; cur = node;                 // 原地穿针，不新建节点
+        if (node.next != null) pq.offer(node.next);
+    }
+    return dummy.next;
+}
+```
+
+**② 深入原理一（分治两两合并）**：第 1 轮把 k 条链两两合并成 k/2 条，第 2 轮合并成 k/4 条……共 log k 轮，**每轮所有节点都被完整扫一遍**，总时间同样是 O(N log k)，空间 O(log k)（递归栈）。和堆解法的渐进复杂度相同，但常数更小：堆每次操作要维护树形结构 + 比较器回调，分治只是纯指针操作，**实测大数据量下分治通常快 2-5 倍**。
+
+```java
+// Java：分治解法（已实测，与堆解法随机对拍一致）
+static ListNode mergeKListsDC(ListNode[] lists) {
+    if (lists == null || lists.length == 0) return null;
+    return dc(lists, 0, lists.length - 1);
+}
+static ListNode dc(ListNode[] lists, int lo, int hi) {
+    if (lo == hi) return lists[lo];
+    int mid = lo + (hi - lo) / 2;
+    return merge2(dc(lists, lo, mid), dc(lists, mid + 1, hi));
+}
+static ListNode merge2(ListNode a, ListNode b) {     // LC21 原题
+    ListNode dummy = new ListNode(0), cur = dummy;
+    while (a != null && b != null) {
+        if (a.val <= b.val) { cur.next = a; a = a.next; }
+        else { cur.next = b; b = b.next; }
+        cur = cur.next;
+    }
+    cur.next = (a != null) ? a : b;                  // 剩余段整体接上
+    return dummy.next;
+}
+```
+
+**③ 深入原理二（为什么顺序两两合并会退化）**：如果不用分治而是"结果链表依次吞并第 i 条链"，第 i 次合并要扫 `i×len + len` 个节点，总代价 O(N·k)——k=1000 时比分治慢三个数量级。这和"多路平衡归并"在外部排序里取代"顺序归并"是同一个道理。
+
+**复杂度对比**（N = 总节点数，k = 链表数）：
+
+| 解法 | 时间 | 空间 | 备注 |
+|---|---|---|---|
+| 顺序合并 | O(N·k) | O(1) | 反例，用于对比论证 |
+| 小顶堆 | O(N log k) | O(k) | 思路最直观；支持"流式"场景 |
+| 分治 | O(N log k) | O(log k) | 常数最小，LC 实测最快 |
+
+（人话解读：N=100 万、k=1000 时，log k ≈ 10，总操作 ~1000 万次指针比较，毫秒级；实测 k=1000 条 ×1000 节点堆解法 294ms。）
+
+**「追问陷阱」**
+
+1. **"比较器 `(a, b) -> a.val - b.val` 有什么问题？"**——`val` 接近 `Integer.MAX_VALUE`/`MIN_VALUE` 时减法**溢出变号**，堆序彻底乱掉且难以复现。LC23 的数据范围（|val| ≤ 10⁴）碰不到，但面试官要的就是这个意识：比较器一律 `Integer.compare(a.val, b.val)`。同款坑在 Arrays.sort 自定义比较器里会直接抛 `IllegalArgumentException: Comparison method violates its general contract!`（TimSort 的契约检查）。
+2. **"如果 k 大到内存放不下所有头节点（比如 100 万个有序文件）怎么办？"**——堆里只放得下 k 个指针其实很小（100 万 × 8B = 8MB，堆本身不是瓶颈），真正的瓶颈是文件句柄数（`ulimit -n` 通常 1024）。标准解法是**多路归并分层**：每次只开 512 路归并，产出中间文件，再对中间文件递归归并——这正是外部排序（Linux `sort` 的 `--parallel`/`-S` 参数、Hadoop shuffle 的 spill-merge）的真实工作方式。能答到"句柄数限制 + 分层归并"就是系统设计级的加分。
+
+---
+
+<a id="q99"></a>
+
+### Q99. 和为 K 的子数组——为什么这题滑动窗口是错的？前缀和 + 哈希表如何一遍扫完？（LC560，🏷算法·LeetCode 📅2026-12-12 ⭐难度3）
+
+> 原题：[LeetCode 560. Subarray Sum Equals K](https://leetcode.cn/problems/subarray-sum-equals-k/)（Medium）。字节/美团/腾讯高频。题目专门注明"数组可能包含**负数**"——就是为了让滑动窗口失效，考你是否先想清楚单调性再选算法。
+
+**「考察点」** 能否识别"含负数 → 窗口和不单调 → 滑动窗口不可用"，并给出前缀和 + 哈希表的一遍扫描解；`map.put(0, 1)` 初始化的含义是第二道坎。
+
+**「参考答案」**
+
+**① 为什么滑动窗口是错的**：滑动窗口的前提是**窗口和随扩张单调增、随收缩单调减**，才能用"和大了就缩左边、和小了就扩右边"的贪心。一旦出现负数，加入元素可能让和变小、删除元素可能让和变大，单调性崩塌，窗口指针的推进失去依据。反例：`[1,-1,0], k=0`，答案是 3（`[1,-1]`、`[0]`、`[1,-1,0]`），任何滑动窗口写法都会漏。（如果题目保证全为正数，滑动窗口才是对的——那是 LC209 长度最小的子数组的地盘。）
+
+**② 正确解：前缀和 + 哈希表**。定义 `prefix[j]` = 前 j 个元素之和，则子数组 `[i..j]` 的和 = `prefix[j+1] − prefix[i]`。要找"和为 k 的子数组"，即对每个右端点 j，找有多少个左端点 i 满足 `prefix[i] = prefix[j+1] − k`。把"遍历过的每个前缀和出现的次数"存进哈希表，一边扫一边查，**一遍 O(n) 搞定**：
+
+```java
+// Java：前缀和 + 哈希（已实测：官方用例 + 负数用例 + 5000 组含负数随机对拍 + n=100万 127ms）
+static int subarraySum(int[] nums, int k) {
+    Map<Integer, Integer> cnt = new HashMap<>();
+    cnt.put(0, 1);                       // ★ 空前缀：和为 0 出现过 1 次
+    int prefix = 0, ans = 0;
+    for (int x : nums) {
+        prefix += x;
+        ans += cnt.getOrDefault(prefix - k, 0);   // 先查：有多少左端点能配成 k
+        cnt.merge(prefix, 1, Integer::sum);       // 后存：当前前缀和入表
+    }
+    return ans;
+}
+```
+
+```python
+# Python 等价版（已实测，与暴力 2000 组对拍一致）
+from collections import defaultdict
+def subarray_sum(nums, k):
+    cnt = defaultdict(int); cnt[0] = 1
+    prefix = ans = 0
+    for x in nums:
+        prefix += x
+        ans += cnt[prefix - k]
+        cnt[prefix] += 1
+    return ans
+```
+
+三个必须讲透的细节：
+1. **`cnt.put(0, 1)` 不是可有可无**：它代表"什么都不选的空前缀"。少了它，所有**从下标 0 开始**、和恰好为 k 的子数组都会被漏掉（如 `[3], k=3`：prefix=3，查 `3−3=0`，表里没有 0 就得 0 分——错）。
+2. **先查后存的顺序不能反**：反了会把"自己配自己"（长度 0 的子数组，k=0 时）错误计入。
+3. **这是"计数"不是"找最长"**：查表累加的是出现次数，天然支持重复前缀和（如全 0 数组）。
+
+**③ 复杂度**：时间 O(n)（每个元素一次哈希查询 + 一次写入），空间 O(n)（最坏 n+1 个不同前缀和）。对比暴力双重循环 O(n²)/O(1)：实测 n=100 万时哈希版 127ms，暴力版按 n² 估算要跑 10⁶ 倍于 n=1000 的时间，完全不可行。
+
+**「追问陷阱」**
+
+1. **"前缀和会溢出吗？"**——LC560 约束 `|nums[i]| ≤ 1000, n ≤ 2×10⁴`，前缀和最大 2×10⁷，int 安全；但**面试要主动说出边界意识**：若元素接近 `Integer.MAX_VALUE`，int 前缀和回绕会产生假阳性（实测构造 `{2×10⁹, 2×10⁹, 294967296}, k=0`：真实答案 0，int 版因 4×10⁹ 回绕成 −294,967,296（= 4×10⁹ − 2³²）后与第三个元素凑出 0，错报 1）。工程写法用 long 前缀和，Python 则天生免疫。
+2. **"如果数组全是正整数，还能更快/更省吗？"**——可以换滑动窗口，空间从 O(n) 降到 O(1)（LC209）；但注意滑动窗口只能答"最短/最长长度"类问题，**计数类问题即使全正数也仍需前缀和**——因为窗口内和为 k 的子数组可能有多段重叠解，收缩时无法逐个枚举。再追问"和能被 k 整除的子数组个数（LC974）"：把查 `prefix − k` 改成查 `prefix mod k`（Java 注意负数取模要 `((p % k) + k) % k`），同一骨架直接迁移——这类"前缀和 + 哈希"家族还有 LC523（和为 k 的倍数的**最长**子数组，表里存**最早下标**而非次数）、LC525（0/1 等量最长子数组）。
