@@ -84,6 +84,9 @@
 - [Q67. 消息队列如何保证"不丢不重"？从三段 ack 到消费端幂等](#q67)（📅2026-11-15 ⭐5）
 - [Q68. 订单超时 30 分钟自动取消，延时任务怎么设计？时间轮、Redis ZSet、MQ 延时消息怎么选](#q68)（📅2026-11-15 ⭐4）
 - [Q69. 缓存热点 key 怎么发现、怎么治理？为什么精确计数不可行而 Count-Min Sketch 可以](#q69)（📅2026-11-15 ⭐4）
+- [Q100. 缓存穿透、击穿、雪崩——"三兄弟"一次讲清：布隆过滤器误判率怎么算、参数怎么选（含实测）](#q100)（📅2026-12-13 ⭐4）
+- [Q101. 订单表分库分表后，LIMIT 100000,10 跨片分页怎么做？深分页为什么是灾难、有哪几种解法？](#q101)（📅2026-12-13 ⭐5）
+- [Q102. 跨三个服务的分布式事务怎么选？2PC/TCC/SAGA/本地消息表一次讲透（含模拟实测）](#q102)（📅2026-12-13 ⭐5）
 
 ### 深度学习（归一化/优化器/正则化/Transformer/微调）
 - [Q10. Transformer 为什么用 LayerNorm 而不是 BatchNorm？RMSNorm 又省了什么？](#q10)（📅2026-10-26 ⭐4）
@@ -6323,3 +6326,333 @@ def subarray_sum(nums, k):
 
 1. **"前缀和会溢出吗？"**——LC560 约束 `|nums[i]| ≤ 1000, n ≤ 2×10⁴`，前缀和最大 2×10⁷，int 安全；但**面试要主动说出边界意识**：若元素接近 `Integer.MAX_VALUE`，int 前缀和回绕会产生假阳性（实测构造 `{2×10⁹, 2×10⁹, 294967296}, k=0`：真实答案 0，int 版因 4×10⁹ 回绕成 −294,967,296（= 4×10⁹ − 2³²）后与第三个元素凑出 0，错报 1）。工程写法用 long 前缀和，Python 则天生免疫。
 2. **"如果数组全是正整数，还能更快/更省吗？"**——可以换滑动窗口，空间从 O(n) 降到 O(1)（LC209）；但注意滑动窗口只能答"最短/最长长度"类问题，**计数类问题即使全正数也仍需前缀和**——因为窗口内和为 k 的子数组可能有多段重叠解，收缩时无法逐个枚举。再追问"和能被 k 整除的子数组个数（LC974）"：把查 `prefix − k` 改成查 `prefix mod k`（Java 注意负数取模要 `((p % k) + k) % k`），同一骨架直接迁移——这类"前缀和 + 哈希"家族还有 LC523（和为 k 的倍数的**最长**子数组，表里存**最早下标**而非次数）、LC525（0/1 等量最长子数组）。
+
+---
+
+<a id="q100"></a>
+
+### Q100. 缓存穿透、击穿、雪崩——"三兄弟"一次讲清：布隆过滤器的误判率怎么算、参数怎么选（含实测）（🏷算法·系统设计 📅2026-12-13 ⭐难度4）
+
+**「考察点」** 三个概念是否真分得清（查不到 vs 热点过期 vs 批量失效/宕机），以及治理手段背后的量化能力——尤其布隆过滤器"无假阴性、有假阳性"的语义和 m/k 参数怎么按业务算。
+
+**「参考答案」**
+
+**基础答案——先把三个词掰开：**
+
+| | 穿透（Penetration） | 击穿（Breakdown） | 雪崩（Avalanche） |
+|---|---|---|---|
+| 本质 | 查**根本不存在**的数据，缓存和 DB 都没有，每次都打到 DB | **一个热点 key** 过期瞬间，海量并发同时打 DB | **大批 key 同时过期**，或 Redis 整体宕机，流量瞬间全落 DB |
+| 典型诱因 | 恶意攻击（伪造不存在的 id）、上游脏数据 | 热 key TTL 到期、被 LRU 逐出 | 同一时刻批量写入设了相同 TTL；单点 Redis 挂了 |
+| 核心对策 | 布隆过滤器挡"一定不存在"；空值缓存 | 互斥重建（只放一个请求查 DB）；逻辑过期 | TTL 加随机抖动；集群高可用；限流降级兜底 |
+
+三者是**不同维度**的问题：穿透是"数据不存在"，击穿是"单点热"，雪崩是"面上崩"。面试先给这张对照表，再逐个展开。
+
+**深入原理一：布隆过滤器为什么能挡穿透**
+
+布隆过滤器 = 一个 m 位的位数组 + k 个独立哈希函数。`add(x)`：k 个哈希各算一个位置，置 1。`contains(x)`：k 个位置**全为 1 才返回"可能存在"**，任一为 0 返回"一定不存在"。
+
+关键语义：**无假阴性（说不存在就真不存在）、有假阳性（说存在可能不存在）**。挡穿透恰好只用它的阴性判断——"一定不存在"的请求直接拒绝，不进 DB；"可能存在"的 1% 误判流量放行进 DB，DB 查不到再走空值缓存兜底。**用假阳性换内存，用无假阴性换安全**，方向刚好匹配。
+
+参数怎么算（这是区分背题和理解的地方）：目标误判率 p、预期元素数 n，则
+
+- 最优位数 **m = −n·ln p / (ln2)²**（p=1% 时 m ≈ 9.59n，即每个元素约 9.6 bit，1 亿 key 才 ~114MB）
+- 最优哈希个数 **k = (m/n)·ln2 ≈ 0.693·m/n**（p=1% 时 k≈7）
+- 实际误判率 **p' = (1 − e^(−kn/m))^k**
+
+**可运行验证（n=10 万，p=1%，实测误判率与理论对照）：**
+
+```python
+import math, random, hashlib
+
+class BloomFilter:
+    def __init__(self, m: int, k: int):
+        self.m, self.k = m, k
+        self.bits = bytearray(m // 8 + 1)
+    def _hashes(self, item: str):
+        # 双哈希技巧(Kirsch-Mitzenmacher): g_i(x)=h1+i*h2, 两次真哈希派生 k 个
+        h1 = int(hashlib.md5(item.encode()).hexdigest(), 16)
+        h2 = int(hashlib.sha1(item.encode()).hexdigest(), 16)
+        for i in range(self.k):
+            yield (h1 + i * h2) % self.m
+    def add(self, item):
+        for pos in self._hashes(item):
+            self.bits[pos >> 3] |= 1 << (pos & 7)
+    def contains(self, item):
+        return all(self.bits[pos >> 3] >> (pos & 7) & 1 for pos in self._hashes(item))
+
+random.seed(42)
+n, fp_target = 100_000, 0.01
+m = int(-n * math.log(fp_target) / (math.log(2) ** 2))
+k = max(1, round(m / n * math.log(2)))
+bf = BloomFilter(m, k)
+for i in range(n): bf.add(f"key:{i}")
+
+assert all(bf.contains(f"key:{i}") for i in range(n))       # 假阴性必须为 0
+trials = 200_000
+empirical = sum(bf.contains(f"miss:{j}") for j in range(trials)) / trials
+theory = (1 - math.exp(-k * n / m)) ** k
+assert abs(empirical - theory) < 0.005
+print(f"m={m} bits({m/8/1024:.1f}KB) k={k} 实测={empirical:.5f} 理论={theory:.5f}")
+```
+
+实测输出：`m=958505 bits(117.0KB) k=7 实测=0.00986 理论=0.01004`——10 万元素只花 **117KB**，误判率与理论公式误差 <0.0002。若用 HashSet 存 10 万个字符串 key，Python 里轻松吃掉 10MB+；这就是布隆"**空间只跟 m 有关、与 key 多长无关**"的碾压优势。
+
+**深入原理二：击穿的两种正解——互斥重建 vs 逻辑过期**
+
+- **互斥重建**：miss 时 `SET lock:key uuid NX PX 3000`，抢到锁的唯一请求查 DB 回填缓存，其余请求短暂自旋后重读缓存。要点：锁必须带超时（防死锁）、释放要 Lua 校验 uuid（防误删他人锁）——就是 Q26 分布式锁那套。单机场景直接用 Caffeine 的 `LoadingCache`（内建 singleflight 语义，同 key 并发只加载一次）。
+- **逻辑过期**：value 里存 `{data, expireAt}`，**物理上永不过期**。发现逻辑过期后，异步开一个线程重建，当前请求**先返回旧值**。牺牲"过期后短暂读到旧数据"，换来热点 key 永远有响应、DB 永远只承受 1 倍重建流量。秒杀商品详情这类"1 秒旧数据无所谓"的场景首选。
+
+**深入原理三：雪崩的分层防御**
+
+1. **TTL 抖动**：`expire = base + random(0, base*0.2)`，把"同一秒集体过期"摊平成均匀失效——一行代码解决 80% 的雪崩。
+2. **高可用**：Redis 主从 + 哨兵/Cluster，防单点宕机型雪崩。
+3. **多级缓存**：本地缓存（Caffeine）→ Redis → DB，Redis 全挂时本地缓存还能扛一阵。
+4. **兜底**：DB 前面加限流（Q27 令牌桶）+ 熔断降级（Sentinel/Hystrix），宁可拒绝部分请求，不能让 DB 被打死后全站瘫痪。**雪崩治理的底线思维：缓存层的任何故障都不应传导为 DB 的雪崩。**
+
+```mermaid
+flowchart LR
+    REQ[请求] --> P{参数合法?}
+    P -->|否| REJ1[拒绝]
+    P -->|是| BF{布隆: 一定不存在?}
+    BF -->|是| REJ2[拒绝/返回空]
+    BF -->|可能存在| C{缓存命中?}
+    C -->|命中且未逻辑过期| RET[返回]
+    C -->|miss| LK{抢到重建锁?}
+    LK -->|是| DB[(查DB回填)] --> RET
+    LK -->|否| W[自旋重读缓存] --> RET
+    DB -.限流+熔断兜底.- DB
+```
+
+**复杂度分析**：布隆 add/contains 均 O(k)（k=7，视为 O(1)）；空间 O(m)，m 只由 n 和目标 p 决定。互斥重建把击穿时 DB 的并发从 N 压到 1；TTL 抖动把雪崩的失效洪峰从"1 秒内全量"摊成"20% 时间窗内均匀"。
+
+**变体/追问「如果 key 有 100 亿个，布隆过滤器还放得下吗？」**——p=1% 时 100 亿元素需要 m≈9.6×10¹⁰ bit ≈ **11.4GB**，单机内存布隆开始吃力。分情况：① 按 key hash **分片**到多个 Redis 实例各存一个子布隆（请求先路由再查），线性扩；② 换**磁盘友好**的结构——RocksDB 内建的分块布隆（block-based bloom，随 SST 文件走磁盘）、或倒排+短指纹方案；③ 降低目标 p 换空间（p=0.1% 要 m≈14.4n），或反过来接受更高 p 让 DB 多扛一点（配空值缓存兜底）；④ 业务收敛：只把"高频被查的 key 空间"（如商品 id 段）放进布隆，长尾直接空值缓存。**答出"p 和 m 是对数-线性可换算的旋钮"即为高分。**
+
+**「追问陷阱」**
+
+1. **"布隆过滤器能删除元素吗？"**——不能。某 key 的 k 个位可能与其他 key 共享，清零会误删别人（把"存在"判成"不存在"——**假阴性是布隆的红线**，穿透挡板瞬间漏风）。要删除用 **Counting Bloom Filter**（每位换成 4bit 计数器，删除即减一，空间×4）或 **Cuckoo Filter**（支持删除、空间效率更好，但满载时插入会失败需扩容）。Redis 官方 RedisBloom 模块同时提供两者；Guava 的 `BloomFilter` 不支持删除，Redis 的 bitmap+自研哈希是最常见的裸实现。
+2. **"数据在变——新商品刚入库还没进布隆，用户马上查，被布隆拒了怎么办？"**——这是布隆做穿透挡板的**时序坑**：必须**先 add 布隆、再对外可见**（写入事务提交后立即 add，且 add 失败要重试/补偿，因为布隆不支持"事务回滚"——好在多 add 一个不存在的 key 只是浪费几 bit，无害）。反过来删除商品时**不要**从布隆删（理由同追问 1），让它永久"可能存在"，靠 DB 查不到后写空值缓存兜底。能主动说出"布隆只增不删 + 空值缓存兜底假阳性"这个组合拳，基本就是满分答案。
+
+
+---
+
+<a id="q101"></a>
+
+### Q101. 订单表分库分表后，`LIMIT 100000, 10` 这种跨片分页查询怎么做？为什么深分页是灾难、有哪几种解法？（🏷算法·系统设计 📅2026-12-13 ⭐难度5）
+
+**「考察点」** 分片查询的"归并"心智模型、深分页 O(offset) 放大的量化认知，以及游标分页/二次查询/异构索引三种解法的适用边界。
+
+**「参考答案」**
+
+**基础答案：** 分库分表后一条 `ORDER BY ts LIMIT offset, limit` 会被中间件（ShardingSphere/MyCat）改写成**每个分片各查 `LIMIT 0, offset+limit`**，把各片结果拉回来**内存归并排序**，再丢弃前 offset 条、取 limit 条。逻辑正确性靠"全局第 offset+1..offset+limit 名一定出现在各片的前 offset+limit 名里"保证——每片都多取一点，归并后全局序才对。
+
+**深入原理一：为什么深分页是灾难（先算一笔账）**
+
+`LIMIT 100000, 10` 在 4 片上意味着：每片回传 100010 条 → 共 **400040 条**在网络上传输、在归并堆里排序，最后只留 10 条，**有效数据占比 0.0025%**。一般化：n 个分片查第 offset 页，传输/归并量 = n×(offset+limit)，**随 offset 线性放大，且乘上分片数**。offset 到百万级时单条查询就能把中间件内存打爆。这就是"分片后深分页比单库深分页更痛"的原因——单库只是 B+ 树上多走 offset 行，分片是**实打实的数据搬运 ×n**。
+
+**可运行验证（4 片路由 + LIMIT 改写 + 归并，与全局暴力排序对照）：**
+
+```python
+import random
+
+N_SHARDS = 4
+def route(user_id: int) -> int:          # 分片键取模路由
+    return user_id % N_SHARDS
+
+random.seed(7)
+shards = {i: [] for i in range(N_SHARDS)}
+all_orders = []
+for uid in range(1, 101):
+    for _ in range(random.randint(1, 5)):
+        order = (uid, random.randint(1, 10**6))   # (user_id, ts)
+        shards[route(order[0])].append(order)
+        all_orders.append(order)
+for s in shards.values():
+    s.sort(key=lambda o: o[1])            # 每片内部按 ts 有序
+
+def cross_shard_page(offset: int, limit: int):
+    """跨片分页：每片改写为 LIMIT 0, offset+limit，归并后丢弃前 offset 条"""
+    fetched = []
+    for s in shards.values():
+        fetched.extend(s[: offset + limit])       # 等价 SQL: LIMIT 0, offset+limit
+    fetched.sort(key=lambda o: o[1])
+    return fetched[offset: offset + limit]
+
+truth = sorted(all_orders, key=lambda o: o[1])    # 全局暴力对照
+for offset, limit in [(0, 10), (37, 5), (200, 20), (len(truth) - 3, 10)]:
+    assert cross_shard_page(offset, limit) == truth[offset: offset + limit]
+print("PASS: 4 组分页对照全部一致")
+```
+
+实测输出：`PASS: 4 组分页对照全部一致`（含尾页越界场景）。同时量化深分页代价：`LIMIT 100000,10 → 每片回传 100010 条 × 4 片 = 400040 条网络传输`。
+
+**深入原理二：三种解法**
+
+1. **游标分页（Cursor / Seek 法，最优解）**：不许跳页，只许"上一页/下一页"。请求带上上一页最后一条的排序键 `(last_ts, last_id)`，SQL 改写为 `WHERE (ts, id) > (last_ts, last_id) ORDER BY ts, id LIMIT 10`——每片只回传 10 条，归并量 O(n×limit)，**与翻到第几页无关**。排序键必须唯一（ts 重复时加 id 兜底），这是"用连续翻页的产品形态换 O(1) 的查询代价"。APP 里的信息流、订单列表几乎全是它。
+2. **二次查询法（延迟关联，允许跳页时的止血带）**：第一轮各片查 `LIMIT 0, offset+limit` 但**只回传排序键**（不回传整行），归并出全局第 offset+1..offset+limit 名的**准确键值区间** [min, max]；第二轮各片按 `WHERE ts BETWEEN min AND max` 精确捞回这几行。网络传输从"n×(offset+limit) 个整行"降为"n×(offset+limit) 个键 + n×limit 个整行"——键很小时（bigint+bigint）传输量降 1~2 个数量级，但**归并排序的 CPU 仍是 O(offset)**，只治网络不治根本。
+3. **异构索引（用空间换查询形态）**：按 user_id 分片的订单表，"运营后台按时间范围全局翻页"这种查询天然跨片。解法是**另建一套按查询维度组织的数据**——宽表（binlog 经 Canal/Flink 同步到按 ts 分片的 ES/HBase，或冗余一份按 merchant_id 分片的副本表）。**分库分表的本质约束：一份数据只能按一个分片键高效查，其他维度要么冗余、要么外挂索引。**
+
+```mermaid
+flowchart TD
+    Q["LIMIT offset,10"] --> J{产品形态?}
+    J -->|连续翻页| C["游标分页 WHERE (ts,id)>(last_ts,last_id)<br/>每片只取10条 ✅ O(n·limit)"]
+    J -->|必须跳页| T{offset 大小}
+    T -->|浅(≤千)| M["常规归并 LIMIT 0,offset+limit"]
+    T -->|深| S["二次查询: 先归并键值区间<br/>再按键精确回捞整行"]
+    J -->|全局多维查询| H["异构索引: binlog→ES/宽表"]
+```
+
+**复杂度分析**：常规归并 O(n·(offset+limit)) 传输 + O(n·(offset+limit)·log) 归并；游标分页 O(n·limit)——与 offset 无关；二次查询传输降为键宽，CPU 仍 O(n·offset·log)；异构索引把跨片查询转成单集群查询，代价是同步链路的延迟（秒级）与一致性运维。
+
+**变体/追问「如果单表就有 100 亿行、根本没分片，深分页怎么办？」**——单库深分页的痛是 B+ 树要**扫过并丢弃 offset 行**（每行还要回表）。解法同源：① 游标分页 `WHERE id > last_id LIMIT 10`（id 有序时走索引范围扫，O(limit)）；② 延迟关联 `SELECT * FROM t JOIN (SELECT id FROM t ORDER BY ts LIMIT 100000,10) x USING(id)`——覆盖索引只扫二级索引小条目拿 10 个 id，再回表 10 次，把"10 万次回表"降成"10 万次索引条目扫描 + 10 次回表"；③ 业务上限制最大页码（Google 搜索也只给你前几十页）。**"深分页的本质是 offset 语义要求先数出前 offset 行"——一切解法都在绕开这个"数"字。**
+
+**「追问陷阱」**
+
+1. **"分片键选 user_id，那按订单号查怎么办？"**——订单号查询若不带 user_id 就得广播全片。标准解法是**基因法**：生成订单号时把 user_id 的后几位（分片基因）嵌进订单号末尾，按订单号查时先取出基因位路由到正确分片——Q46 分布式 ID 的"借位"思想在路由上的复用。答出"基因法/映射表二选一，基因法无额外查询"是亮点。
+2. **"跨片的 COUNT/SUM/聚合和分页一起用呢，比如'查总数 + 第 3 页'？"**——COUNT 各片各算再相加没问题；但 `ORDER BY + LIMIT` 与聚合混用时中间件会先归并再聚合，内存开销同样被 offset 放大。更阴的追问是**跨片事务与全局排序的一致性**：翻页期间有新订单插入，用户可能看到重复/漏单——游标分页天然免疫（键值区间单调），offset 分页无解，只能产品上接受或加快照隔离。能把"分页正确性"上升到"快照语义"层面讨论，就是资深信号。
+
+
+---
+
+<a id="q102"></a>
+
+### Q102. 下单要"扣库存 + 扣余额 + 加积分"，跨了三个微服务三个库——分布式事务方案怎么选？2PC/TCC/SAGA/本地消息表一次讲透（含模拟实测）（🏷算法·系统设计 📅2026-12-13 ⭐难度5）
+
+**「考察点」** 是否理解"分布式事务没有银弹，只有'一致性强度 × 性能 × 改造成本'的三角权衡"，以及每种方案的失败语义（谁回滚、怎么回滚、悬挂/空回滚是什么）。
+
+**「参考答案」**
+
+**基础答案：** 单库事务靠 ACID，跨库跨服务后 XA 太慢、纯靠调用链又会留下中间态。工业界五条路线，按一致性从强到弱：
+
+| 方案 | 一致性 | 性能 | 业务改造 | 代表实现 |
+|---|---|---|---|---|
+| 2PC/XA | 强 | 差（同步阻塞、锁资源到全程结束） | 无 | MySQL XA、Atomikos |
+| TCC | 强（业务层面） | 中 | **大**（每个操作写 Try/Confirm/Cancel 三个接口） | Seata TCC、ByteTCC |
+| SAGA | 最终一致 | 好 | 中（每步写正向+补偿操作） | Seata SAGA、Camunda |
+| 本地消息表 | 最终一致 | 好 | 小 | 自研 + MQ |
+| 事务消息 | 最终一致 | 好 | 小 | RocketMQ half message |
+
+**选型口诀：能最终一致就绝不强一致；强一致里能 TCC 就不 XA；写少读多的长流程用 SAGA；异步解耦场景无脑本地消息表/事务消息。** 互联网订单主链路（下单-支付-发货）绝大多数是"同步 TCC 保资金 + 异步消息保履约"的混合体。
+
+**深入原理一：2PC 为什么慢——阻塞点在哪**
+
+两阶段：**Prepare**（协调者问所有参与者"能提交吗"，参与者执行事务但**不提交**，持有行锁回答 yes）→ **Commit**（全 yes 才通知提交）。致命处：从 Prepare 完成到 Commit 到达之间，**所有参与者的锁一直持有**，且协调者单点宕机时参与者只能干等（不敢提交也不敢回滚）。跨机房一个来回几十 ms，锁持有时间 = 最慢参与者 + 协调者决策，热点行（库存）直接被锁死。这就是 XA 在 OLTP 高并发场景基本被判死刑的原因。
+
+**深入原理二：TCC 的三个阶段和三大坑**
+
+TCC 把"锁数据库行"升维成"锁业务资源"：
+- **Try**：预留资源（扣库存 → **冻结**库存；扣余额 → 冻结金额）
+- **Confirm**：全部 Try 成功后真正扣减冻结部分（幂等）
+- **Cancel**：任一 Try 失败，释放冻结（幂等）
+
+三大坑（面试官最爱往这里挖）：
+1. **空回滚**：Try 因网络超时根本没到达，协调者却触发了 Cancel——Cancel 要能识别"没 Try 过"直接返回成功（查冻结记录不存在即空回滚）。
+2. **悬挂**：Cancel 先执行完，迟到的 Try 才到达并冻结了资源——之后没人再管它，资源永久悬挂。解法：Try 执行前检查该事务是否已有 Cancel 记录，有则拒绝。
+3. **幂等**：Confirm/Cancel 都可能被重试多次，必须幂等（事务状态表 + 唯一键）。
+
+**深入原理三：SAGA——长事务的补偿链**
+
+把大事务拆成一串本地事务 T1→T2→T3，每个 Ti 配一个补偿 Ci。失败时**反向补偿**：T3 失败 → 执行 C2、C1。两种协调风格：**编排式**（中心协调器按状态机推进，Seata SAGA）与**协同式**（各服务通过事件互相触发，无中心但流程散落在代码里难追踪）。SAGA 的软肋：**没有隔离性**——T2 已提交、T3 还没跑时，别的请求能看到 T2 的中间态；补偿也可能失败（钱已打出、货已发出），所以补偿操作要挑"可逆"的动作设计（先冻结后扣款，而不是直接扣款）。
+
+**深入原理四：本地消息表——最朴素也最可靠的最终一致**
+
+核心洞察：**"业务写库"和"记录待发消息"在同一个本地事务里，是原子的**。
+
+1. 本地事务：`INSERT 订单` + `INSERT msg_table(state=PENDING)` 一起提交；
+2. 后台任务扫 PENDING → 发 MQ → 成功才标 SENT；发送环节崩溃，state 仍是 PENDING，下轮重发（**MQ 里会出现重复消息**）；
+3. 消费端**先查去重表**（biz_key 唯一索引）再执行效果，且**效果与去重标记同一事务提交**——重复消息被幂等吞掉。
+
+发送端 at-least-once + 消费端幂等 = **业务效果恰好一次（effectively exactly-once）**。RocketMQ 事务消息是它的产品化：half message 代替 msg_table，broker 回查代替扫表任务，省掉自建消息表。
+
+**可运行验证（SQLite 模拟：注入发送端崩溃/MQ 重投/消费端 ack 前崩溃，断言下游效果恰好一次）：**
+
+```python
+import random, sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE orders(id INTEGER PRIMARY KEY, amount INT, status TEXT);
+CREATE TABLE msg_table(id INTEGER PRIMARY KEY AUTOINCREMENT, biz_key TEXT UNIQUE,
+                       payload TEXT, state TEXT DEFAULT 'PENDING', retry INT DEFAULT 0);
+CREATE TABLE downstream_done(biz_key TEXT PRIMARY KEY);       -- 消费端去重表
+CREATE TABLE points_added(biz_key TEXT PRIMARY KEY, pts INT); -- 下游真实效果
+""")
+mq, network_ok = [], {"flag": True}
+mq_seen, mq_dup_count = {}, 0
+
+def place_order(oid, amount):
+    """本地事务：订单 + 消息原子写入"""
+    with db:
+        db.execute("INSERT INTO orders VALUES(?,?,?)", (oid, amount, "PAID"))
+        db.execute("INSERT INTO msg_table(biz_key,payload,state) VALUES(?,?, 'PENDING')",
+                   (f"order-{oid}", f"{{'oid':{oid},'amount':{amount}}}"))
+
+def relay():
+    """扫 PENDING 发消息，成功才标 SENT；'崩溃'时消息已进 MQ 但没标 → 下轮重发"""
+    global mq_dup_count
+    for mid, biz_key, payload in db.execute(
+            "SELECT id,biz_key,payload FROM msg_table WHERE state='PENDING'").fetchall():
+        mq.append((biz_key, payload))
+        mq_seen[biz_key] = mq_seen.get(biz_key, 0) + 1
+        if mq_seen[biz_key] > 1: mq_dup_count += 1
+        if network_ok["flag"]:
+            with db:
+                db.execute("UPDATE msg_table SET state='SENT', retry=retry+1 WHERE id=?", (mid,))
+
+def consume_one(crash_after_effect=False):
+    if not mq: return
+    biz_key, payload = mq.pop(0)
+    if db.execute("SELECT 1 FROM downstream_done WHERE biz_key=?", (biz_key,)).fetchone():
+        return                                  # 幂等命中，重复消息吞掉
+    with db:                                    # 效果 + 去重标记同一事务
+        db.execute("INSERT INTO points_added VALUES(?,?)", (biz_key, 100))
+        db.execute("INSERT INTO downstream_done VALUES(?)", (biz_key,))
+    if crash_after_effect:                      # 已提交但 ack 前崩溃 → MQ 重投
+        mq.append((biz_key, payload))
+
+random.seed(0)
+for oid in range(1, 101):
+    place_order(oid, random.randint(10, 500))
+    if random.random() < 0.2:                   # 20% 发送环节"断网崩溃"
+        network_ok["flag"] = False
+        relay()
+        network_ok["flag"] = True
+    relay()
+    for _ in range(3):
+        consume_one(crash_after_effect=(random.random() < 0.15))  # 15% ack 前崩溃
+while mq: consume_one()
+
+dups = db.execute("SELECT biz_key,COUNT(*) c FROM points_added GROUP BY biz_key HAVING c>1").fetchall()
+n_eff = db.execute("SELECT COUNT(*) FROM points_added").fetchone()[0]
+n_ord = db.execute("SELECT COUNT(*) FROM orders WHERE status='PAID'").fetchone()[0]
+assert not dups and n_eff == n_ord == 100
+print(f"PASS: 100 笔订单 → 下游效果恰好 100 次, 0 重复; "
+      f"{mq_dup_count} 条消息被重复投递, 全部被消费端幂等吞掉")
+```
+
+实测输出：`PASS: 100 笔订单 → 下游效果恰好 100 次, 0 重复; 20 条消息被重复投递, 全部被消费端幂等吞掉`——三类故障（发送端崩溃→重发、MQ 重投、消费端 ack 前崩溃→再重投）随机注入下，**没有任何一笔订单加了两次积分，也没有一笔漏加**。注意实现里最关键的一行：`points_added` 与 `downstream_done` 必须**同一事务**提交，若先加积分后写去重标记、中间崩溃，重投就会加两次——这正是"消费端幂等"最常见的实现 bug。
+
+```mermaid
+flowchart LR
+    subgraph TX[本地事务·原子]
+        O[(INSERT 订单)] --- M[(INSERT msg PENDING)]
+    end
+    M --> R[Relay 扫表发 MQ]
+    R -->|成功| S[标 SENT]
+    R -->|崩溃| M2[state 仍 PENDING<br/>下轮重发→MQ 重复]
+    S --> MQ((MQ at-least-once))
+    M2 --> MQ
+    MQ --> C{消费端查去重表}
+    C -->|已存在| X[吞掉]
+    C -->|不存在| E[效果+去重标记<br/>同一事务提交] --> ACK[ack]
+    E -->|ack 前崩溃| MQ
+```
+
+**复杂度分析**：本地消息表每笔业务多一次同事务 INSERT（O(1)）+ relay 扫表（按 state 索引 O(log n + k)）；吞吐瓶颈在 MQ 与去重表写入，可按 biz_key 分片水平扩展。对比：2PC 锁持有时间为全链路 RTT 级；TCC 冻结/解冻各一次写，热点行锁粒度更小但 QPS 翻倍；SAGA 每步都是短本地事务，吞吐最好但中间态可见。
+
+**变体/追问「如果'加积分'这个下游服务永远起不来，消息一直重试怎么办？」**——重试要有**边界**：指数退避 + 最大重试次数（如 16 次），超限进**死信队列（DLQ）**并告警，人工介入或定时对账任务兜底。更进一步的追问是"**怎么发现漏单**"——最终一致体系必须配**对账**：定时任务比对上游订单表与下游效果表（T+1 全量或小时级增量），差异自动补单。"消息表保实时、对账保兜底"是资金级系统的标配双保险。
+
+**「追问陷阱」**
+
+1. **"本地消息表和 RocketMQ 事务消息选哪个？"**——语义等价，差在运维形态：消息表**不依赖特定 MQ**（Kafka/RabbitMQ 都行）、消息状态自己可见可查可重放，代价是自建扫表任务和消息表膨胀（要归档清理）；事务消息省掉消息表，但**绑定 RocketMQ**、回查逻辑要自己实现（查本地事务状态返回 COMMIT/ROLLBACK/UNKNOWN）。团队已用 RocketMQ 选事务消息，否则消息表更通用。只答"事务消息更先进"是背题，答出"回查接口本质就是把扫表任务外包给 broker"才是理解。
+2. **"TCC 的 Try 成功了，Confirm 一直失败怎么办？钱冻结了永远不放？"**——Confirm 必须设计成**可无限重试的幂等操作**（它只是把冻结转扣减，没有业务上的失败理由），框架层（Seata）会持久化事务日志重试到成功为止，重试超限告警人工处理。真正不能重试到成功的是 **Cancel 之后的 Confirm**（悬挂防护要保证两者互斥）。这题往下还能挖"**冻结资源要不要给用户展示**"（余额冻结 vs 直接扣减的产品语义）——分布式事务的方案选择从来不只是技术问题，还牵着产品与资金安全语义。
+
