@@ -12,7 +12,7 @@ DATE = os.environ.get('SATA_DATE') or _t.strftime('%Y-%m-%d')
 SSD_KW = re.compile(r'(固态|SSD|ssd)')
 HDD_KW = re.compile(r'(机械硬盘|机械|HDD|酷鱼|酷狼|酷鹰|蓝盘|紫盘|红盘|银河|Exos|企业级|监控盘|监控硬盘|垂直盘|空气盘|氦气)')
 # portable / accessory — not internal SATA drives
-EXCLUDE_KW = re.compile(r'(硬盘盒|移动硬盘|便携|PSSD|U盘|优盘|type-?c|Type-?C|USB3\.0|USB 3\.0|usb3|扩展坞|内存条|散热器|支架|数据线|易驱线|光驱位|硬盘座|底座|扩展|NAS整机|服务器整机)', re.I)
+EXCLUDE_KW = re.compile(r'(硬盘盒|移动硬盘|便携|PSSD|U盘|优盘|type-?c|Type-?C|USB3\.0|USB 3\.0|usb3|扩展坞|内存条|散热器|支架|数据线|易驱线|光驱位|硬盘座|底座|扩展|NAS整机|服务器整机|My\s*Passport|Elements|新翼系列)', re.I)
 SATA_HINT = re.compile(r'(SATA|sata|Sata|2\.5英寸|2\.5寸|3\.5英寸|3\.5寸|串口)')
 CAP_RE = re.compile(r'(\d+(?:\.\d+)?)\s*TB|(\d{2,5})\s*GB|(\d{2,5})\s*G(?![BHz])|(?<!\d)(\d)\s*T(?![Bb\w])', re.I)
 
