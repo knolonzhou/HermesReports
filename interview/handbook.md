@@ -104,6 +104,9 @@
 - [Q82. PyTorch 为什么默认"累加"梯度而不是覆盖？从反向传播的计算图讲到梯度累积训练](#q82)（📅2026-12-07 ⭐4）
 - [Q83. Xavier 和 Kaiming 初始化的方差是怎么推出来的？为什么 ReLU 网络用 Xavier 会在 50 层后"信号归零"（实测）](#q83)（📅2026-12-07 ⭐5）
 - [Q84. Dropout 为什么训练时除以 (1−p)、推理时却什么都不做？讲讲 inverted dropout 和它的正则化本质](#q84)（📅2026-12-07 ⭐4）
+- [Q103. 遗忘门如何缓解梯度消失？为什么遗忘门 bias 要初始化为 1（LSTM cell 手写对拍 + T=150 梯度实测）](#q103)（📅2026-12-14 ⭐4）
+- [Q104. Mamba 凭什么挑战 Transformer？选择性 SSM：离散化、输入依赖 Δ/B/C、并行扫描（实测）](#q104)（📅2026-12-14 ⭐5）
+- [Q105. 为什么 LLaMA/PaLM 都把 FFN 换成 SwiGLU？门控乘性交互、8/3 参数对齐（含 x1·x2 拟合实测）](#q105)（📅2026-12-14 ⭐4）
 
 ### LLM/Agent 工程（RAG/工具调用/MCP/推理优化）
 - [Q13. RAG 检索不准怎么办？从 embedding 到重排的完整调优链路](#q13)（📅2026-10-27 ⭐4）
@@ -6656,3 +6659,158 @@ flowchart LR
 1. **"本地消息表和 RocketMQ 事务消息选哪个？"**——语义等价，差在运维形态：消息表**不依赖特定 MQ**（Kafka/RabbitMQ 都行）、消息状态自己可见可查可重放，代价是自建扫表任务和消息表膨胀（要归档清理）；事务消息省掉消息表，但**绑定 RocketMQ**、回查逻辑要自己实现（查本地事务状态返回 COMMIT/ROLLBACK/UNKNOWN）。团队已用 RocketMQ 选事务消息，否则消息表更通用。只答"事务消息更先进"是背题，答出"回查接口本质就是把扫表任务外包给 broker"才是理解。
 2. **"TCC 的 Try 成功了，Confirm 一直失败怎么办？钱冻结了永远不放？"**——Confirm 必须设计成**可无限重试的幂等操作**（它只是把冻结转扣减，没有业务上的失败理由），框架层（Seata）会持久化事务日志重试到成功为止，重试超限告警人工处理。真正不能重试到成功的是 **Cancel 之后的 Confirm**（悬挂防护要保证两者互斥）。这题往下还能挖"**冻结资源要不要给用户展示**"（余额冻结 vs 直接扣减的产品语义）——分布式事务的方案选择从来不只是技术问题，还牵着产品与资金安全语义。
 
+
+<a id="q103"></a>
+
+### Q103. 2026 年了还有必要懂 LSTM 吗？把遗忘门如何缓解梯度消失讲透，并回答"为什么遗忘门 bias 要初始化为 1"（🏷深度学习 📅2026-12-14 ⭐难度4）
+
+**「考察点」**：能否从反向传播的链式乘积角度解释门控 RNN 的记忆机制，而不是只会背"三门结构图"。
+
+**「参考答案」**
+
+**基础答案**：vanilla RNN 每个时间步的隐状态更新是 $h_t = \tanh(W_{hh} h_{t-1} + W_{xh} x_t + b)$。反向传播时，损失对早期时刻的梯度要连乘 T 个 $\text{diag}(\tanh'(\cdot)) W_{hh}$ 雅可比——只要 $W_{hh}$ 的谱半径小于 1，梯度就按指数衰减（梯度消失）；大于 1 则指数爆炸。LSTM 的核心改进是给信息通路装了一道**可学习的阀门**：cell state 沿时间的更新是一条**加性**路径
+
+$$c_t = f_t \odot c_{t-1} + i_t \odot g_t$$
+
+反向传播时 $\frac{\partial c_t}{\partial c_{t-1}} = f_t$（对角阵，逐元素相乘），于是 $\frac{\partial c_T}{\partial c_0} = \prod_{t=1}^{T} f_t$。**没有权重矩阵连乘**，梯度衰减只取决于遗忘门的开合程度：$f_t \approx 1$ 时梯度近乎无损地穿过上百个时间步（所谓"梯度高速公路 / constant error carousel"）；需要遗忘时网络也能学会把 $f_t$ 压到 0，主动切断旧信息——vanilla RNN 做不到"选择性地忘"。
+
+**深入原理**：
+
+1. **为什么遗忘门 bias 初始化为 1**（Jozefowicz et al. 2015 的著名 trick）：训练初期 $f_t = \sigma(W_f [h_{t-1}; x_t] + b_f)$，权重接近 0 时 $f_t \approx \sigma(b_f)$。若 $b_f = 0$ 则 $f_t \approx 0.5$，T 步连乘后 $0.5^{60} \approx 10^{-18}$——梯度还没学会怎么开门就已经消失殆尽，长依赖根本训不动。设 $b_f = 1$ 后 $\sigma(1) \approx 0.73$，衰减大幅放缓，给优化器留出"学会按数据开关门"的窗口。
+
+2. **门控解决的是"梯度沿时间的传播"，不是"梯度沿层的传播"**——后者是残差连接（Q29）的领域。LSTM 的 $c_t = f_t \odot c_{t-1} + \dots$ 和 ResNet 的 $y = F(x) + x$ 是同构的思想：加法路径让雅可比里出现恒等项。
+
+3. **实测数据**（`/root/venvs/torch-verify` 验证，误差 1e-8 级）：
+   - 手写 LSTM cell 与 `nn.LSTM` 逐时刻对拍，output/h_n/c_n 最大误差 **5.96e-08**——验证了公式实现（注意 PyTorch 把四组门权重打包成 `(4H, D)`，顺序是 **i, f, g, o**，手写拆分时最容易在这里翻车）；
+   - 同样 `N(0, 0.3)` 初始权重、LSTM 遗忘门 bias 设 1，比较损失（取最后时刻输出之和）对**第一个时刻输入** $x_0$ 的梯度范数：
+
+   | 序列长度 T | vanilla RNN ‖∂L/∂x₀‖ | LSTM ‖∂L/∂x₀‖ | 比值 |
+   |---|---|---|---|
+   | 30 | 2.90e-09 | 4.34e-04 | 1.5e5 × |
+   | 60 | 1.08e-18 | 7.11e-09 | 6.6e9 × |
+   | 150 | **0.0**（float32 下溢） | 1.77e-20 | — |
+
+   vanilla RNN 在 T=150 时梯度已完全下溢为 0；LSTM 仍保有可训练的微小梯度。
+   - 链式乘积公式验证：autograd 算出的 $\partial c_T / \partial c_0$ 与手算 $\prod_t f_t$ 最大误差 **9.3e-10**；T=15、$f_t$ 均匀随机时 $\prod f_t \approx 3.7\times10^{-3}$——即便门"半开"，衰减也是多项式般温和而非矩阵连乘的指数级。
+
+4. **LSTM 也治不好的病**：$f_t$ 恒小于 1 时 $\prod f_t$ 终究指数衰减，只是底数从"谱半径"换成了"门值"，可学的底数更接近 1；对 500+ 步的超长依赖仍然吃力，这是后来 Transformer 用自注意力"任意两位置 O(1) 直连"取代 RNN 的动机之一。另外梯度爆炸没有消失——所以 LSTM 时代标配 **gradient clipping**（按范数裁剪，如 clip_norm=1.0）。
+
+**核心代码**（手写 cell，与 nn.LSTM 对拍通过）：
+
+```python
+# PyTorch 打包权重: W_ih (4H, D), 门顺序 i, f, g, o
+gates = x[t] @ W_ih.T + b_ih + h @ W_hh.T + b_hh   # (B, 4H)
+i, f, g, o = gates.split(H, dim=1)
+i, f, g, o = i.sigmoid(), f.sigmoid(), g.tanh(), o.sigmoid()
+c = f * c + i * g            # 加法通路：dc_t/dc_{t-1} = f，无矩阵连乘
+h = o * torch.tanh(c)
+```
+
+**「追问陷阱」**
+
+1. **"GRU 和 LSTM 选哪个？参数量差多少？"**——GRU 把 i/f 合并为一个更新门 z（$h_t = (1-z)\odot n + z\odot h_{t-1}$），没有独立 cell state。实测 `nn.GRU(512,512)` 参数 1,575,936 vs `nn.LSTM(512,512)` 2,101,248，**恰好 3/4**（3 组门 vs 4 组门，输入无关门控）；手写 GRU cell 与 nn.GRU 对拍误差 1.19e-07。经验上中小数据量 GRU 常常不输 LSTM 且更快，大数据量 LSTM 略占优——但真正该答的是：2026 年这个选择题在工程上已经边缘化，两者都被 Transformer 取代，懂它们的价值在于理解门控/加法通路这套思想在现代架构里的转世（如 Mamba 的选择性状态空间、GLU/SwiGLU 门控 FFN、LSTM 式的 highway connection）。
+2. **"既然有遗忘门了为什么还要输出门 o？"**——$c_t$ 是无界的记忆累加器，直接当隐状态输出会让下一步的门控计算吃到量级失控的值；$h_t = o_t \odot \tanh(c_t)$ 用 tanh 把输出压回 (-1,1)，再用 o 门决定"这一步暴露多少记忆给外界"。记忆（c）和表达（h）解耦——写黑板的人不必每一步都大声朗读。
+
+---
+
+<a id="q104"></a>
+
+### Q104. Mamba 凭什么挑战 Transformer？把"选择性状态空间模型（SSM）"讲清楚：连续→离散化、选择性机制、以及为什么线性递归还能并行训练（含实测）（🏷深度学习 📅2026-12-14 ⭐难度5）
+
+**「考察点」**：是否理解 SSM 的数学骨架（线性时不变系统的离散化）、"选择性"打破了什么假设、以及 associative scan 如何让 O(L) 推理和并行训练两全。
+
+**「参考答案」**
+
+**基础答案**：SSM 把序列建模写成一个线性状态空间系统的离散化。连续形式 $h'(t) = A h(t) + B x(t)$，$y(t) = C h(t)$；用零阶保持（ZOH）以步长 $\Delta$ 离散化后得到递推
+
+$$h_t = \bar A h_{t-1} + \bar B x_t, \qquad y_t = C h_t, \quad \bar A = e^{\Delta A}$$
+
+由于递推是**线性**的，可以展开成卷积（推理 O(1)/步），也可以训练时用**并行扫描**一次算完——这就是 Mamba 的核心竞争力：**推理时像 RNN（恒定显存、线性时间），训练时像 Transformer（可并行）**，彻底避开注意力矩阵 $O(L^2)$ 的显存与计算。
+
+**深入原理**：
+
+1. **S4 的局限 = LTI（线性时不变）**：经典 S4 里 $A, B, C, \Delta$ 都是**与输入无关**的固定参数。时不变系统对序列做的是一种全局滤波，它**无法根据内容决定"记什么、忘什么、检索什么"**——做不了"把当前 token 复制到输出"这种 in-context 检索任务（Mamba 论文里 LTI SSM 在 induction head 类任务上接近随机）。
+
+2. **选择性 = 让 B、C、Δ 依赖输入**：Mamba 用一个小线性层从当前隐状态投影出 $B_t = s_B(x_t)$、$C_t = s_C(x_t)$、$\Delta_t = \text{softplus}(s_\Delta(x_t) + b_\Delta)$。$\Delta_t$ 大 → $\bar A = e^{\Delta A} \to 0$（A 为负实数），旧状态被冲刷，"聚焦当下"；$\Delta_t$ 小 → $\bar A \to 1$，状态几乎不动，"持久记忆"。这正是 LSTM 遗忘门的 SSM 转世——**门控思想换了件线性系统的马甲**（对照 Q103）。代价是 B/C/Δ 依赖输入后系统不再时不变，**卷积展开失效**，只能用扫描。
+
+3. **并行扫描（associative scan）**：递推 $h_t = a_t h_{t-1} + b_t$ 定义在算子 $(a_1, b_1) \bullet (a_2, b_2) = (a_1 a_2,\; a_2 b_1 + b_2)$ 下——可证满足**结合律**，于是 Hillis-Steele/Blelloch 扫描能以 **O(log L) 深度、O(L log L) 工作量**并行完成（JAX 的 `lax.associative_scan`、PyTorch 生态的 `cumulative_trapezoid` 式原语同理）。实测（torch CPU，Hillis-Steele 手写扫描 vs 串行循环，d_inner=64, N=16）：
+   - 串行 vs 并行扫描输出 max|diff| = **2.98e-08**（等价性成立；⚠️ 实测坑：算子左右操作数顺序写反会得 1.5e-01 的误差——`op(左邻居累积, 当前)` 顺序必须严格对应 $(a_1,b_1)\bullet(a_2,b_2)$ 里 1=更早时刻）；
+   - 长度外推：L 从 2048→4096，注意力前向耗时 **24.2×**（理论 16×，超出部分是注意力矩阵撑爆 CPU cache），SSM 并行扫描仅 **3.1×**（理论 L log L ≈ 4.4×）。
+
+4. **硬件感知**：Mamba 不显式物化 $h_t \in \mathbb{R}^{L \times H \times N}$（那比注意力矩阵还大），而是像 FlashAttention 一样做 kernel fusion：HBM 里只存输入输出，扫描在 SRAM 里分块完成，$\bar A, \bar B$ 现场重算。**"算法上并行、显存上串行"**是它能在 GPU 上跑赢同规模 Transformer 的工程关键。
+
+5. **结构**：Mamba block = 线性投影分两路，一路过 causal conv1d → SSM，另一路 SiLU 门控相乘（$y = \text{SSM}(\text{conv1d}(x)) \odot \text{SiLU}(z)$），再投影输出。没有 MLP、没有注意力，整个 block 就这一个"序列混合器"。
+
+**实测代码骨架**（与串行递推对拍通过）：
+
+```python
+# 选择性核心: dt/B/C 全部由 x 投影而来
+dt, Bm, Cm = torch.split(x_proj(x), [1, N, N], dim=-1)
+dt = F.softplus(dt + dt_bias)              # 输入依赖的步长
+dA = torch.exp(dt.unsqueeze(-1) * A)       # (B,L,H,N), A = -exp(A_log) < 0
+dBx = dt.unsqueeze(-1) * Bm.unsqueeze(2) * x.unsqueeze(-1)
+# 串行: h_t = dA[:,t]*h_{t-1} + dBx[:,t];  y_t = (h_t*Cm[:,t]).sum(-1) + D*x
+# 并行: Hillis-Steele scan, op((a1,b1),(a2,b2)) = (a1*a2, a2*b1+b2)
+```
+
+**变体/现状**：Mamba-2 把对角 A 进一步退化为**标量**（每步一个数），递推变成半可分离矩阵（semiseparable）乘法，可直接用 matmul 表达——"SSD（状态空间对偶）"，吞吐再上一层；Jamba/Zamba 走 Mamba+注意力混合层路线；2026 年主流长上下文方案（如各家 hybrid 模型）多为"大部分层 SSM/线性注意力 + 少量全注意力层"的混搭。
+
+**「追问陷阱」**
+
+1. **"既然 SSM 是 O(L)，为什么工业界没有全面抛弃注意力？"**——SSM 的状态是**固定大小**（H×N）的有损压缩，精确检索任意历史 token（如 copy/recall 密集任务、长文档 QA 的 needle-in-haystack）天然吃亏；注意力的 KV Cache 存全部历史，检索无损但贵。所以答案是**混合架构**：全注意力负责精确检索，SSM 负责长程趋势与恒定推理成本。只答"SSM 更快所以会赢"或"注意力更强所以不会变"都是单线程思维。
+2. **"Δ（步长）为什么必须 softplus 保证正数？它和'分辨率'什么关系？"**——$\bar A = e^{\Delta A}$ 要求 $\Delta > 0$ 且 $A$ 特征值负实部，系统才稳定（谱半径 < 1，递推不发散）。Δ 的语义是"这一步覆盖多少连续时间"：语音/图像这类**均匀采样**信号 Δ 可以固定；文本 token 之间"信息密度"差异巨大，Δ 必须逐 token 自适应——这就是为什么 S4（固定Δ）到 S5/Mamba（输入依赖Δ）的跨越是质变。softplus 而非 exp 是为了小值区梯度更稳、避免 Δ 爆炸。
+
+---
+
+<a id="q105"></a>
+
+### Q105. 为什么 LLaMA/PaLM/Gemma 全家都把 FFN 换成 SwiGLU？从 GLU 的"门控线性单元"讲到 8/3 系数与乘性交互的表达能力（含实测）（🏷深度学习 📅2026-12-14 ⭐难度4）
+
+**「考察点」**：是否理解 Transformer FFN 的角色、GLU 门控带来的乘性交互、以及"参数量对齐"这个工程细节——而不是只会说"SwiGLU 效果更好"。
+
+**「参考答案」**
+
+**基础答案**：标准 Transformer 的 FFN 是 $\text{FFN}(x) = W_2\,\sigma(W_1 x + b_1) + b_2$，即"升维 4d → 逐元素非线性 → 降维"。GLU（Gated Linear Unit，Dauphin et al. 2017）把中间层改成**两路投影相乘**：
+
+$$\text{GLU}(x) = (W_1 x) \odot \sigma(V x)$$
+
+一路当**内容**，一路当**门**（sigmoid 值域 (0,1) 控制每个维度通过多少）。SwiGLU = 把 sigmoid 门换成 SiLU/Swish 激活：$\text{SwiGLU}(x) = \text{SiLU}(W_1 x) \odot (V x)$，其中 $\text{SiLU}(z) = z \cdot \sigma(z)$（实测恒等式通过）。PaLM、LLaMA 全系、Gemma、Mistral 的 FFN 都是 SwiGLU 变体，Noam Shazeer 2020 年的论文《GLU Variants Improve Transformer》系统对比了 GEGLU/SwiGLU/ReGLU/Bilinear，结论是门控类变体在等参数量下一致地降低 perplexity。
+
+**深入原理**：
+
+1. **乘性交互是免费的能力升级**：ReLU-FFN 里 $W_2 \sigma(W_1 x)$ 的每个输出是输入的**分段线性**函数——逼近 $x_1 x_2$ 这种双线性交互只能靠折线堆。GLU 的 $\odot$ 让网络**原生携带二阶项**：一个隐单元 $(w_1\cdot x)(v_1 \cdot x)$ 展开就是 x 的二次型。**实测**（拟合 $f(x_1,x_2)=x_1 x_2$，h=16，Adam+cosine 4000 步）：
+
+   | 结构 | 残差 MSE |
+   |---|---|
+   | ReLU-MLP | 1.18e-03（分段线性逼近极限） |
+   | SwiGLU | 1.69e-05 |
+   | 纯 GLU（bilinear） | **5.75e-15**（机器精度） |
+
+   更狠的是构造性证明：单隐单元 GLU，手工置 $w_g=[1,0], w_u=[0,1], w_d=1$，输出**恰好**等于 $x_1 x_2$，误差 0.000e+00。ReLU-MLP 无论多宽都只能逼近。注意力矩阵的 $QK^T$ 也是乘性的——GLU 相当于给 FFN 补上了同款"按内容调制"的机制。
+
+2. **8/3 系数：参数量对齐**（面试最容易丢分的细节）：GLU 家族有**三个**矩阵（gate/up/down）而 ReLU-FFN 只有两个。要和 $d_{ff}=4d$ 的标准 FFN 参数量持平，需 $3 \cdot d \cdot d_{ff}' = 2 \cdot d \cdot 4d \Rightarrow d_{ff}' = \frac{8}{3}d$。实测 d=4096：ReLU-FFN 134,217,728 vs SwiGLU($d_{ff}$=10922) 134,221,824，比值 1.0000。LLaMA-7B 的 intermediate_size=11008 ≈ 8/3×4096 再对齐到 128 的倍数（TPU/GPU 矩阵核喜欢整倍数）。**所以 SwiGLU 的胜利是"同参数量下更强"，不是"堆了更多参数"**——对比实验的公平性就在 8/3 里。
+
+3. **为什么 SiLU 而不是 sigmoid**：SiLU 平滑非单调（在 x≈-1.28 有个小凹谷，最小值≈-0.28），梯度处处存在且近似线性区更宽；纯 sigmoid 门在饱和区梯度趋零。Shazeer 的扫描里 GEGLU（GELU 门）与 SwiGLU 基本打平——**"有门"比"什么门"重要得多**，这与 Noam 论文里略带嘲讽的结论一致（"改进与选择哪种激活函数关系不大"）。
+
+4. **训练稳定性视角**：FFN 是 Transformer 里参数量的大头（2/3），其激活的尺度直接影响残差流。门控把激活值动态限制在内容×门 ∈ 合理量级，配合 RMSNorm（Q10）在前，深度堆叠时激活方差更稳。
+
+**核心代码**（前向与手算对拍 max|diff|=0.000e+00）：
+
+```python
+# LLaMA 风格 SwiGLU FFN: 三个无 bias 线性层
+class LlamaMLP(nn.Module):
+    def __init__(self, d, d_ff):   # d_ff = round_up(8/3*d, 128)
+        self.gate_proj = nn.Linear(d, d_ff, bias=False)
+        self.up_proj   = nn.Linear(d, d_ff, bias=False)
+        self.down_proj = nn.Linear(d_ff, d, bias=False)
+    def forward(self, x):
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+```
+
+**「追问陷阱」**
+
+1. **"SwiGLU 是万能钥匙吗？什么场景它反而不划算？"**——门控的乘法是逐元素稠密运算，推理时 gate/up 两路投影使**激活显存（KV 之外的中间张量）多 50%**，MoE 场景里三个矩阵也让专家并行的通信/切分多一个维度。超长上下文推理里 FFN 权重加载是主要带宽瓶颈，同参数量下 SwiGLU 三矩阵 vs 两矩阵的**权重读取次数相同但形状不同**，kernel 效率略降。小模型（<100M）上收益边际递减，有些小模型仍用 ReLU/GELU-FFN 省工程复杂度。
+2. **"和注意力的 softmax 门控、Mamba 的 SiLU 门控是一回事吗？"**——本质同源：都是**乘性条件计算**（multiplicative interaction）——"一路算内容、一路算权重、相乘"。注意力是内容×注意力权重的**加权求和**（跨位置），GLU 是**同位置逐维度**的门控，Mamba block 的 $\text{SSM}(x) \odot \text{SiLU}(z)$ 又是序列混合器级别的门。识别出这个模式在 2020 后架构里的普遍化（GLU→Mamba gate→MoE router 的 softmax 加权），比孤立背 SwiGLU 公式高一个段位。
+3. **"8/3 怎么推的？"**——现场推：$3 d \cdot d_{ff}' = 2 d \cdot 4d$，约掉 $d$ 得 $d_{ff}' = 8d/3$。追问 LLaMA-7B 的 11008 怎么来的：8/3×4096=10922.67，向上对齐 128 的倍数 → 11008（11008 = 86×128）。答不出对齐这步说明没看过真实 config。
+
+---
