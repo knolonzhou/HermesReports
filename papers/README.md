@@ -4,6 +4,7 @@
 
 | 日期 | 论文 | Venue / 来源 | 关键词 |
 |---|---|---|---|
+| 2026-12-14 | [PyRUA-Coder 1.0: 实时开放世界机器人智能体（写代码代替思维链）](2026-12-14-pyrua-coder-residual-context-robot-agent.md) | arXiv 2612.17172 · HF Daily Papers 12-13 热榜（95 票，当日第 2）· 开源项目+论文对照（DAGroup-PKU/PyRUA-Lean Coder 分支，Apache-2.0）· 北大 DAGroup+NVIDIA+Magenta Labs | Code-as-Action、RCR 残差上下文推理、残差上下文蒸馏、统一 harness+身体卡、finish 自主喊停奖励、纯仿真训练零样本上真机、18-45× 省 token、0.91s/回合 |
 | 2026-12-13 | [KTransformers-FineTune: Beyond Offload（KT-FT 异构 MoE 微调）](2026-12-13-kt-ft-cocompute-moe-finetune.md) | arXiv 2612.13730 · HF Daily Papers 12-11 热榜（15 赞，作者评论区答疑）· 开源项目+论文对照（kvcache-ai/ktransformers，19.8k star，Apache-2.0）· 清华+Approaching.AI+浙大 | CPU-GPU co-compute、语义感知布局引擎、VNNI 单份权重异步重排、工作窃取抗路由倾斜、LoRA Expert、671B 微调仅需 10GB 显存、4-16× 吞吐 |
 | 2026-12-12 | [Can Coding Agents Build Search Engines? (Search-Engine Bench)](2026-12-12-search-engine-bench-coding-agents.md) | arXiv 2612.16984 · HF Daily Papers 12-11 热榜（29 赞）· 开源项目+论文对照（VectorSpaceLab/Search-Engine-Bench，Apache-2.0）· BAAI+中科大+斯坦福 | 搜索引擎工程基准、47 任务两阶段隔离评测、质量-延迟门控打分、越狱判官、四大失败模式 B1-B4、658 runs |
 | 2026-12-11 | [SkillHarm: Lifecycle-Aware Skill-Based Attacks via Automated Construction](2026-12-11-skillharm-lifecycle-skill-attacks.md) | **EMNLP 2026 主会 · Outstanding Paper Award** · 开源项目+论文对照（OSU-NLP-Group/SkillHarm）· OSU+Amazon AGI+斯坦福 | Agent skill 投毒、自变异跨会话攻击、12类风险分类学、AutoSkillHarm 自动造毒、cASR 潜在脆弱性 |
