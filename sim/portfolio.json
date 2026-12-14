@@ -148,10 +148,10 @@
   },
   {
    "date": "2026-12-14",
-   "equity": 19651.66,
+   "equity": 19652.19,
    "cash": 18354.2,
-   "market_value": 1297.45,
-   "return_pct": -1.742
+   "market_value": 1297.99,
+   "return_pct": -1.739
   }
  ],
  "trades": [
@@ -403,5 +403,5 @@
    "realized_pnl": -11.9
   }
  ],
- "updated_at": "2026-12-14T14:32:53"
+ "updated_at": "2026-12-14T15:05:46"
 }
