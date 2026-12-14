@@ -2,7 +2,7 @@
  "name": "全球配置组合",
  "start_date": "2026-11-01",
  "initial_capital": 20000.0,
- "cash": 18240.247909905116,
+ "cash": 18187.201909905118,
  "holdings": [
   {
    "code": "513030",
@@ -38,6 +38,13 @@
    "shares": 2,
    "avg_cost": 135.327,
    "bought_at": "2026-11-01"
+  },
+  {
+   "code": "518880",
+   "name": "黄金ETF华安",
+   "shares": 7,
+   "avg_cost": 7.578,
+   "bought_at": "2026-12-14"
   }
  ],
  "history": [
@@ -375,7 +382,16 @@
    "price": 7.578,
    "amount": 53.05,
    "realized_pnl": -4.84
+  },
+  {
+   "date": "2026-12-14",
+   "action": "BUY",
+   "code": "518880",
+   "name": "黄金ETF华安",
+   "shares": 7,
+   "price": 7.578,
+   "amount": 53.05
   }
  ],
- "updated_at": "2026-12-14T13:28:23"
+ "updated_at": "2026-12-14T13:28:35"
 }
