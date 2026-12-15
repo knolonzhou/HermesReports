@@ -2,15 +2,8 @@
  "name": "全球配置组合",
  "start_date": "2026-11-01",
  "initial_capital": 20000.0,
- "cash": 18354.201909905118,
+ "cash": 18520.628128250442,
  "holdings": [
-  {
-   "code": "513030",
-   "name": "德国ETF华安",
-   "shares": 100,
-   "avg_cost": 1.789,
-   "bought_at": "2026-11-01"
-  },
   {
    "code": "159920",
    "name": "恒生ETF华夏",
@@ -152,6 +145,13 @@
    "cash": 18354.2,
    "market_value": 1297.99,
    "return_pct": -1.739
+  },
+  {
+   "date": "2026-12-15",
+   "equity": 19648.11,
+   "cash": 18520.63,
+   "market_value": 1127.48,
+   "return_pct": -1.759
   }
  ],
  "trades": [
@@ -401,7 +401,17 @@
    "price": 1.67,
    "amount": 167.0,
    "realized_pnl": -11.9
+  },
+  {
+   "date": "2026-12-15",
+   "action": "SELL",
+   "code": "513030",
+   "name": "德国ETF华安",
+   "shares": 100,
+   "price": 1.66,
+   "amount": 166.0,
+   "realized_pnl": -12.9
   }
  ],
- "updated_at": "2026-12-14T15:05:46"
+ "updated_at": "2026-12-15T15:05:46"
 }
