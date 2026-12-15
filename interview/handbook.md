@@ -38,6 +38,9 @@
 - [Q88. 什么是安全点（Safepoint）？为什么一个 for(int i) 循环能让全 JVM 卡住几百毫秒？（TTSP / strip mining 实测）](#q88)（📅2026-12-09 ⭐5）
 - [Q89. DirectByteBuffer 的堆外内存到底靠什么释放？为什么堆监控正常、容器却被 OOMKilled？（Cleaner / MaxDirectMemorySize 实测）](#q89)（📅2026-12-09 ⭐4）
 - [Q90. Lambda 表达式是匿名内部类的语法糖吗？invokedynamic 与 LambdaMetafactory 完整链路（实测）](#q90)（📅2026-12-09 ⭐4）
+- [Q109. Arthas 是怎么"钻"进正在运行的 JVM 的？Java Agent 与 Instrumentation：premain/agentmain 双路径与字节码改写（实测）](#q109)（📅2026-12-16 ⭐4）
+- [Q110. Spring Boot 冷启动太慢？AppCDS 凭什么跳过类加载大头——三步流程与实测 3.8 倍提速](#q110)（📅2026-12-16 ⭐4）
+- [Q111. 生产不能加日志，怎么"看见"热点方法、分配源和去优化？JFR 的事件模型与开销账（实测三类事件）](#q111)（📅2026-12-16 ⭐4）
 
 
 ### 并发（JMM/锁/AQS/虚拟线程/线程池）
@@ -7004,3 +7007,240 @@ flowchart TB
 2. **"你说 FT 会遗忘，那 LoRA 只动低秩增量，总不会了吧？"**——会，只是轻。LoRA 冻结原权重、只训 Δ=BA（Q12），通用能力保留得比全参 FT 好得多；但 Δ 依然叠加在所有前向计算上，训练数据分布太窄（只有领域问答）时，模型会学到"见什么都用领域模板答"的偏置——通用 benchmark 掉几个点是常态。工程解法：训练集里**混入 5~20% 通用指令数据**（replay），并把"base 模型通用分数回退 <1%"写进上线门禁。
 
 ---
+
+<a id="q109"></a>
+
+### Q109. Arthas 是怎么"钻"进正在运行的 JVM 的？Java Agent 与 Instrumentation：premain/agentmain 双路径与字节码改写（实测）（🏷JVM 📅2026-12-16 ⭐难度4）
+
+**「考察点」** 是否理解 APM/诊断工具（Arthas、SkyWalking、Pinpoint、async-profiler 的 Java 侧）的底层机制——Java Agent 的两种加载路径、Instrumentation API 的能力边界，以及"不重启改字节码"到底改了什么。
+
+**「参考答案」**
+
+**基础答案**：先白话——Java Agent（Java 探针）是官方提供的"**在 JVM 运行期间插手类字节码**"的机制：你给 JVM 一个特殊的 jar，JVM 就允许这个 jar 里的代码注册一个"拦截器"（Transformer），此后**每一个类的字节码在真正被 JVM 使用之前，都会先流经你的拦截器**，你可以原样放行、也可以改完再交回去。所有 APM 的 `trace`/`watch` 功能本质都是：拦截目标方法所在类 → 在方法开头结尾插入计时代码 → 上报。入口有两条：
+
+| 路径 | 入口方法 | 时机 | 启动方式 | 典型使用者 |
+|---|---|---|---|---|
+| 静态 | `premain(String, Instrumentation)` | **main() 之前** | `-javaagent:xx.jar=参数` 写在启动命令里 | SkyWalking、Pinpoint、OpenTelemetry Java Agent（全链路追踪必须从第一行代码就在场） |
+| 动态 | `agentmain(String, Instrumentation)` | **JVM 已经在跑** | Attach API 连上目标进程后 `loadAgent()` | Arthas、`jcmd JVMTI.agent_load`（线上诊断，不用重启） |
+
+两条路径拿到的核心能力都是 `java.lang.instrument.Instrumentation` 接口的同一个实例。
+
+**深入原理**（以下全部在本机 JDK 17 实测）：
+
+1）**最小 Agent 长什么样**。一个类 + 一个 MANIFEST，就是全部：
+
+```java
+public class TimingAgent {
+    public static void premain(String agentArgs, Instrumentation inst) {
+        inst.addTransformer((loader, className, beingRedefined, pd, classBuf) -> {
+            // 返回 null = 放行不改；返回 byte[] = 用新字节码替换
+            // 真实 APM 在这里用 ASM/ByteBuddy 把 classBuf 改掉再返回
+            return null;
+        });
+    }
+}
+```
+
+MANIFEST.MF 必须声明 `Premain-Class: TimingAgent`（动态版是 `Agent-Class`）。实测启动：
+
+```
+$ java -javaagent:timing-agent.jar=hello App
+[Agent] premain 执行, agentArgs=hello, 此刻 main() 还没运行
+[Agent] 已加载类数量: 836
+[Transformer] 拦截到类加载: App (字节码大小 425 bytes)
+[App] main() 开始运行
+```
+
+注意输出顺序——**premain 在 main 之前，且 JVM 启动时已经默默加载了 836 个类**（JDK 基础类库），Transformer 能拦到之后加载的每一个。
+
+2）**动态 attach 的握手过程**。这是 Arthas 的入口魔法：Attach API 会往目标进程的 `/tmp/.java_pid<pid>` Unix socket 写一条 `load` 命令；目标 JVM 内部的 **Attach Listener 线程**收到后，创建一个新线程执行 `Agent-Class` 声明的 `agentmain`。实测对一个正在每秒打 tick 的进程注入：
+
+```
+$ java -cp attach/loader AttachLoader 1331825 attach-agent.jar
+[Loader] agent 已注入 pid=1331825
+[Idle] tick 23, thread=Thread[main,5,main]        ← 目标进程 main 还在跑
+[AttachAgent] agentmain 被调用! args=dynamic-args-123, 此刻目标 JVM 的 main() 已经在跑了
+[AttachAgent] isRetransformClassesSupported=true
+[Idle] tick 24                                     ← 目标进程完全没停
+```
+
+关键点：**注入过程目标进程不停机**，agent 代码跑在目标 JVM 内部新开的线程里。这也解释了 Arthas 为什么"随用随装、attach 完就能 trace"。
+
+3）**premain 拦"未来"，agentmain 补"过去"**。premain 天然覆盖所有类（都还没加载）；但动态 attach 时目标类早就加载完了，Transformer 拦不到"过去式"——所以需要 `retransformClasses(Class<?>...)`：**强制已加载的类重新走一遍所有 Transformer**（前提 MANIFEST 里声明 `Can-Retransform-Classes: true`，实测 `isRetransformClassesSupported=true`）。限制：retransform **不能加/删/改字段和方法签名**，只能改方法体——所以 APM 能插计时逻辑，但不能凭空给类加个方法（那是 redefinition 之外的热部署框架如 JRebel 用更激进 hack 做的事）。
+
+4）**字节码改写在改什么**。`transform()` 收到的是类的原始 `byte[]`，APM 用 ASM（SkyWalking）或 ByteBuddy（Arthas/OpenTelemetry）解析后在方法 enter/exit/异常处织入回调，返回新 `byte[]`。`trace com.foo.Service *` 的本质：retransform `Service` 类 → 每个方法包一层计时 → 数据经环形缓冲异步上报。开销来自三处：字节码多出的指令、每次调用的回调、统计聚合——所以 Arthas 用完要 `stop` 卸载。
+
+5）**能力清单**（`Instrumentation` 接口）：`getAllLoadedClasses()`（实测 attach 时目标进程已加载 749 个类）、`getObjectSize(obj)`（精确对象大小，Q76 JOL 之外的官方途径）、`appendToBootstrapClassLoaderSearch()`（往根加载器塞 jar，APM 需要让业务类"看得见"自己的 API 包）、以及 JVMTI 级的 `isModifiableClass` 等。
+
+```mermaid
+sequenceDiagram
+    participant L as AttachLoader(你的诊断机)
+    participant S as /tmp/.java_pid<pid> socket
+    participant T as 目标JVM Attach Listener线程
+    participant A as agentmain(注入的代码)
+    L->>S: VirtualMachine.attach(pid) 握手
+    S->>T: 唤醒 Attach Listener
+    L->>S: loadAgent(jar路径, 参数)
+    T->>A: 新线程执行 agentmain
+    A->>A: addTransformer + retransformClasses(目标类)
+    Note over A: 目标类的字节码被重新<br/>流过 Transformer 并替换
+    L->>S: detach() 断开(注入的代码留在JVM里)
+```
+
+怎么读这张图：左侧两个参与者是"外部诊断进程"，socket 是官方留的后门（所以要求**同一个 OS 用户**才能 attach，这是安全边界）；右侧发生在目标 JVM 内部。detach 只是断开连接，agent 代码从此常驻目标进程——这就是为什么 Arthas 要显式 `stop` 来卸载。
+
+**「追问陷阱」**
+1. **"任何进程都能 attach 到别的 JVM 吗？生产上怎么防？"** —— 不能随意：Attach 走 `/tmp/.java_pid<pid>` Unix domain socket，文件权限是 700，**只有同一个 UID（或 root）能连**；跨用户 attach 直接被拒。加固手段：启动加 `-XX:-EnableDynamicAgentLoading`（JDK 21+ 默认对动态 attach 打警告，未来版本可能默认禁止——JEP 451），或干脆 `-XX:+DisableAttachMechanism` 彻底关掉 attach（jcmd/jstack/jmap 也全失效，要权衡）。能答出"这是供应链攻击面：拿到同用户 shell 就能往 JVM 里塞任意代码"是安全加分项。
+2. **"premain 抛异常会怎样？agentmain 抛呢？"** —— premain 抛异常 → JVM **启动失败直接退出**（agent 是启动链路的一部分）；agentmain 抛异常 → 只杀死那个 Attach Listener 派生的线程，目标进程照常跑，attach 调用方收到 AgentLoadException。所以写 agent 必须自己兜住所有异常——APM 的铁律是"**探针绝不能搞死宿主**"。
+
+<a id="q110"></a>
+
+### Q110. Spring Boot 冷启动太慢？AppCDS 凭什么跳过类加载大头——三步流程与实测 3.8 倍提速（🏷JVM 📅2026-12-16 ⭐难度4）
+
+**「考察点」** 是否理解 Java 启动慢的真正瓶颈（类加载的 IO+解析+链接开销），能否讲清 CDS→AppCDS→AOT Cache（Project Leyden）的演进逻辑，并给出可落地的启动优化组合拳——Serverless/弹性扩缩容时代这是高频实战题。
+
+**「参考答案」**
+
+**基础答案**：先白话——Spring Boot 应用启动时，JVM 要从几十个 jar 里**读出、解析、校验、链接上万个 class 文件**（Spring PetClinic 官方数据：约 21,000 个类），这些字节码处理每次启动都从头做一遍，而**每次做的结果其实一模一样**。CDS（Class Data Sharing，类数据共享）的思路：把这些类"处理完的半成品"存成一个**归档文件（.jsa）**，下次启动直接内存映射（mmap）进来，跳过读 jar、解析字节码、验证链接的大部分工作。JDK 10 起默认自带一个只含 JDK 类的归档（`classes.jsa`）；**AppCDS**（JDK 10 GA 的 JEP 310）则允许把**你自己的应用类和第三方库类**也存进归档——这就是治 Spring Boot 冷启动的正药。
+
+**深入原理**（本机 JDK 17 实测）：
+
+1）**实测数据：1500 个类的加载，217ms → 57ms**。构造一个反射加载 1500 个类的启动负载，三步走：
+
+```bash
+# 第 1 步：训练跑——让 JVM 记下实际加载了哪些类
+java -XX:DumpLoadedClassList=app.lst -cp app.jar Startup
+# 第 2 步：按清单把"处理好的类"dump 成归档（9.4MB）
+java -Xshare:dump -XX:SharedClassListFile=app.lst \
+     -XX:SharedArchiveFile=app.jsa -cp app.jar
+# 第 3 步：生产启动带上归档
+java -Xshare:on -XX:SharedArchiveFile=app.jsa -cp app.jar Startup
+```
+
+实测（各跑 3 次取典型值）：
+
+| 模式 | 启动耗时（加载+反射调用 1500 类） | 说明 |
+|---|---|---|
+| `-Xshare:off` | 203~252ms | 每次都完整读 jar+解析+链接 |
+| `-Xshare:auto`（JDK 默认） | 220~230ms | 只共享了 JDK 类，应用类没进归档，**基本没提速** |
+| `-Xshare:on` + app.jsa | **55~61ms** | **约 3.8 倍**，类直接从归档 mmap |
+
+验证类确实来自归档（`-Xlog:class+load`）：
+
+```
+[0.060s][info][class,load] G0 source: shared objects file   ← 来自 jsa 归档
+[0.108s][info][class,load] G0 source: file:.../app.jar      ← off 时：来自 jar
+```
+
+**注意 auto 那一行**：很多人以为"我开了 Java 就有 CDS 加速"——默认归档只有 JDK 类，你的 Spring 全家桶一个都没共享，所以**AppCDS 必须自己做第 1、2 步**。
+
+2）**为什么快：跳过了哪些工作**。普通启动一个类要走：jar 里找 class 文件（zip 解压）→ 读入字节数组 → 解析 class 文件格式 → 字节码校验 → 分配元数据结构（Klass）→ 符号表登记 → 链接（准备/解析）。归档里存的已经是**解析好的内部元数据布局**，`mmap` 进来后指针修正（archive relocation）一下就能用——IO、解压、解析、校验全省。附带红利：多个 JVM 进程 mmap 同一个 jsa 文件，**物理内存页共享**（容器密度场景省内存）；Spring Boot 3.3+ 官方内建支持（`-Dspring.context.checkpoint` 配合的 CRaC 是另一条路线，勿混淆——CRaC 是"快照整个进程"，AppCDS 只是"快照类元数据"）。
+
+3）**限制与坑**（都是工程上真踩的）：
+   - **classpath 必须一致**：归档记录了 jar 的路径/大小/时间戳校验和，jar 更新后归档自动失效（JVM 打 warning 后静默回退到普通加载，**不会报错**——所以发布流水线里"归档生成"必须跟 jar 构建绑在一起）。
+   - `-Xshare:on` 在归档无效时**直接启动失败**，生产建议用 `auto` 保命、CI 里验证归档有效性。
+   - dump 时 **classpath 不能是目录**（实测报 `Cannot have non-empty directory in paths`），必须打 jar。
+   - 签名类（sealed jar）不进归档；自定义 ClassLoader 加载的类默认也进不去（AppCDS 支持部分自定义 loader，需 `-XX:+UnlockDiagnosticVMOptions -XX:+AllowArchivingWithJavaAgent` 之类的开关，看版本）。
+
+4）**演进：JDK 24 的 AOT Cache（JEP 483，Project Leyden）把这条路走得更远**。AppCDS 存的是"解析好的元数据"，AOT Cache 更进一步：把类**加载+链接完成后**的状态直接存档，还能把训练跑时收集的运行数据（如 lambda、方法 profile）一起带上，并且归档格式不再要求 classpath 逐字节一致那么苛刻。用法几乎同构（`-XX:AOTMode=record` 训练跑 → `-XX:AOTMode=create` 生成 → `-XX:AOTCache=` 生产用），JDK 25 又用 JEP 514 把前两步合成一条 `-XX:AOTCacheOutput=app.aot`。官方实测 Spring PetClinic 启动 4.486s → 2.604s（**提速 42%**，归档 130MB）。JEP 483 官方还点名："Spring Boot 用户今天在老 JDK 上用 CDS 就能吃到大部分收益"——因为 PetClinic 的收益大头来自读+解析阶段。JDK 28 的 JEP 544 计划再往前一步：**连 JIT 编译后的机器码都提前生成**（AOT Code Compilation），把"预热爬坡"也消掉。
+
+```mermaid
+graph LR
+    A[每次启动:<br/>读jar+解析+校验+链接<br/>~2万个类全部重做] -->|CDS/AppCDS<br/>JDK10+| B[归档存解析好的元数据<br/>mmap直接映射<br/>实测1500类 217ms→57ms]
+    B -->|AOT Cache JEP483<br/>JDK24+| C[存加载+链接完成态<br/>PetClinic 4.5s→2.6s]
+    C -->|JEP544 计划JDK28| D[连JIT机器码都预编译<br/>启动即接近峰值性能]
+```
+
+怎么读这张图：从左到右是"把启动期工作提前（shift left）"的程度不断加深——Leyden 项目的口号就是把 just-in-time 的活越来越多地挪到 ahead-of-time 做。每一代都兼容上一代的训练跑思路：**跑一次代表性启动，把成果存下来给之后所有实例用**。
+
+**「追问陷阱」**
+1. **"训练跑（第 1 步）用什么负载跑？没跑到的类不就共享不了？"** —— 对，这是 AppCDS 的核心工程问题：**归档只覆盖训练跑实际加载的类**。冷路径类（异常分支、低频功能）训练跑没触发就进不了归档，首次用到时仍走慢路径。对策：训练跑尽量覆盖典型启动+常用接口（JEP 483 原文建议"合成训练跑：完整配置并演练典型生产代码路径"）；Spring Boot 3.x 可以结合 `-Dspring.context.exit=onRefresh`（刷新完容器即退出，专为训练跑设计）把 Bean 全加载出来。答出"归档收益上限=训练跑覆盖率"就是理解了本质。
+2. **"这和 GraalVM Native Image 比怎么选？"** —— 定位不同：Native Image 把整个应用 AOT 编成原生可执行文件，启动 ~50ms 级、但**没有 JIT 峰值性能**（PGO 部分弥补）、反射/动态代理要写配置、构建分钟级；AppCDS/AOT Cache 保持 HotSpot 全部动态性和峰值性能，收益小一些（百毫秒到秒级）但**零改造、零风险**。经验法则：Serverless 短命函数优先试 Native Image；常驻微服务扩容提速用 AOT Cache + 渐进流量接入（配合 Q35 的 JIT 预热问题一起答是加分项）。
+
+<a id="q111"></a>
+
+### Q111. 生产不能加日志，怎么"看见"热点方法、分配源和去优化？JFR 的事件模型与开销账（实测三类事件）（🏷JVM 📅2026-12-16 ⭐难度4）
+
+**「考察点」** 是否掌握生产环境的**低开销可观测性**手段——JFR（Java Flight Recorder，JVM 内建的"飞行记录仪"）如何做到 1% 以内开销持续录制，它与 async-profiler/APM 采样的关系，以及拿到 .jfr 文件后怎么读出结论而不是"打开了不会看"。
+
+**「参考答案」**
+
+**基础答案**：先白话——JFR 是 JVM 自带的**黑匣子**：像飞机的飞行记录仪一样，把 JVM 内部发生的事件（谁在占 CPU、谁在疯狂 new 对象、哪里发生了锁等待、GC 每次停多久、哪个方法被去优化了）持续写进一个**环形缓冲**，需要时 dump 成 `.jfr` 文件分析。它的关键特性是**开销可控到能常开在生产**：Oracle/OpenJDK 官方口径是 default 配置下 <1% 性能影响（因为事件都是 JVM 内部早已存在的探针点，写的是二进制、无字符串拼接、无锁竞争设计）。
+
+启动方式（本机实测）：
+
+```bash
+# 启动即录制，15 秒后写文件
+java -XX:StartFlightRecording=duration=15s,filename=rec.jfr,settings=profile App
+# 或者对正在跑的进程动态开启/导出（生产常用，无需重启）
+jcmd <pid> JFR.start name=r1 settings=default maxage=1h
+jcmd <pid> JFR.dump  name=r1 filename=/tmp/now.jfr
+```
+
+两套预设配置：`default`（低开销、常开，采样类事件阈值高）和 `profile`（诊断用，采样更密、开启分配剖析等，开销高些，官方建议 <2%）。
+
+**深入原理**（三类事件全部本机 JDK 17 实测）：
+
+1）**事件从哪来：不是"插桩"，是 JVM 早就埋好的探针点**。JFR 事件分两类：**瞬时事件**（GC 开始/结束、类加载、去优化——JVM 执行到那里时顺手记一条）和**周期采样事件**（`jdk.ExecutionSample` 每 ~10-20ms 抓一次所有线程的栈，`jdk.NativeMemorySample` 等）。这就是它比"往代码里插日志"便宜的根本原因：**不改字节码、不加同步**，采样线程独立于业务线程。对比：Arthas 的 `trace` 需要 retransform 目标类（见 Q109），有针对性但有改写开销；JFR 是"全景低精度"，APM 是"业务链路带语义"，async-profiler 是"高精度火焰图"——三者互补而非替代。
+
+2）**实测一：CPU 热点方法**。跑一个混合负载（热点方法 + 高频分配 + 类型双态），用 `jfr print` 统计执行采样里的栈帧：
+
+```
+$ jfr print --events jdk.ExecutionSample rec2.jfr | grep -oE 'JfrWorkload\.[a-zA-Z]+' | sort | uniq -c | sort -rn
+    779 JfrWorkload.main
+    671 JfrWorkload.hot
+      1 JfrWorkload$Circle.area
+```
+
+解读：`hot` 和 `main` 吃掉绝大多数 CPU 采样 → 热点就在这两处。`Circle.area` 只有 1 次是因为它被 **JIT 内联**进 `hot` 了——**火焰图上"看不见"的方法往往是被内联了**，这是读采样数据的常识坑。
+
+3）**实测二：分配源定位（内存问题的第一现场）**。`jdk.ObjectAllocationSample` 事件带 `objectClass`（分配了什么）、`weight`（采样权重，代表这段时间该点分配了多少字节）、`stackTrace`（在哪分配的）：
+
+```
+jdk.ObjectAllocationSample {
+  objectClass = byte[] (classLoader = bootstrap)
+  weight = 192.1 kB
+  eventThread = "main"
+  stackTrace = [ JfrWorkload.main(String[]) line: 23 ]   ← 精确到源码行
+}
+```
+
+44/47 条采样都指向 `byte[]`，栈顶落在同一行——**"哪个方法在疯狂造对象"这类问题，JFR 一个事件就答完**，而 GC 日志只能告诉你"分配很快"（对比 Q55 的排查链路：GC 日志定触发原因 → JFR/async-profiler 定分配来源）。注意 JDK 16+ 用统一的 `ObjectAllocationSample`（带 weight 采样）替代了老的 `ObjectAllocationInNewTLAB`/`OutsideTLAB`（本次实测后两者计数为 0，正是这个原因——**看老教程找不到事件不是没分配，是事件名变了**）。
+
+4）**实测三：去优化（Deoptimization）事件**。JIT 的投机假设失败时（见 Q35 的分层编译），JFR 记下**哪个方法、什么原因、采取什么动作**：
+
+```
+jdk.Deoptimization {
+  method = JfrWorkload.main(String[])
+  reason = "uninitialized"
+  action = "reinterpret"
+  stackTrace = [ JfrWorkload.main(String[]) line: 25 ]
+}
+```
+
+白话解读：`reason=uninitialized` = 那个调用点上 C2 假设"这里永远是某个具体类型/永远不抛异常"，运行时假设破了；`action=reinterpret` = 退回**解释执行**重新收集 profile（还有 `recompile`、`make_not_entrant` 等动作）。**为什么值得盯**：偶发一两条正常；如果某个方法**高频反复去优化**，说明它的类型/分支画像极不稳定（典型：一个接口有十几个实现、或大量 `instanceof` 分支），C2 永远优化不成功，性能长期卡在解释档——这种"预热后依然慢"的疑难杂症，GC 日志和 APM 都看不出来，JFR 的 Deoptimization 事件是唯一线索。
+
+5）**开销账与工程纪律**（面试常考"你敢在生产开吗"）：
+   - `default` 配置常开：<1%（Oracle 官方口径），因为高频采样事件默认关闭或阈值高。
+   - `profile` 配置：官方建议 <2%，但**开启分配剖析（ObjectAllocationSample）在高分配率应用上可能显著更高**——分配事件密度和分配速率成正比，压测环境验证过再上生产。
+   - 缓冲策略：`maxsize`/`maxage` 控制环形缓冲上限（如 `maxage=1h` 只留最近一小时，磁盘写满自动覆盖），**不会撑爆磁盘**；`dumponexit=true` 保证进程崩溃时留下现场。
+   - 事故排查的黄金组合（生产可直接抄）：`-XX:StartFlightRecording=maxage=24h,maxsize=500m,dumponexit=true,filename=/var/log/app.jfr` 常开 → 出问题时 `jcmd JFR.dump` 取最近现场，**不用复现**。
+
+```mermaid
+graph TD
+    A[生产出现性能问题] --> B{能提前录制吗?}
+    B -->|已常开 JFR| C[jcmd JFR.dump 取最近现场<br/>不用复现问题]
+    B -->|没开| D[jcmd JFR.start settings=profile<br/>录 60 秒再 dump]
+    C --> E[jfr summary 看事件全景]
+    D --> E
+    E --> F[CPU 慢: ExecutionSample<br/>统计栈帧找热点]
+    E --> G[内存涨: ObjectAllocationSample<br/>看 weight+行号找分配源]
+    E --> H[预热后仍慢: Deoptimization<br/>找反复去优化的方法]
+    E --> I[停顿毛刺: GCPhasePause 类事件<br/>配合 safepoint 日志见 Q88]
+```
+
+怎么读这张图：JFR 的价值不只是"能录"，而是**一次录制同时回答四类问题**——这也是它优于"临时加日志"的地方：日志只能回答你事先想到的问题，JFR 录的是全景现场，事后可以反复从不同角度问。
+
+**「追问陷阱」**
+1. **"JFR 和 async-profiler 有什么区别？都采样，用哪个？"** —— 采样机制类似但定位不同：async-profiler 走 `AsyncGetCallTrace` + perf_events，能做**CPU/alloc/lock 火焰图**、精度更高（可抓 JIT 内联帧、能配 `-e` 硬件事件如 cache-miss），但它是外部 agent、要 attach、输出是火焰图不是一堆结构化事件；JFR 是 JVM 内建，**除了 CPU 采样还带 100+ 种语义事件**（GC 各阶段耗时、编译、类加载、socket 读写、锁竞争、堆配置变化），并且可以常开留现场。实战答法：**要"为什么慢"的全景和事后追溯用 JFR；要精确到某函数的 CPU 火焰图或 cache 行为用 async-profiler**（顺带一提：async-profiler 能直接输出 jfr 格式，两者分析工具链可以打通，用 JMC 打开 ap 的火焰图）。
+2. **"采样会不会漏掉短命线程/短方法？"** —— 会，这是所有采样式工具的**采样偏差**：周期采样（默认 10ms 级）看不到执行 <1ms 的方法，也看不到采样间隔之间生灭的线程；高频短调用要靠"次数多所以总会被采到"来体现，而**偶发的一次性慢操作几乎必然漏**。对策：这类问题用**瞬时事件**而不是采样事件（如 `jdk.SocketWrite`、`jdk.JavaMonitorWait` 带阈值，超阈值就必记）；或者干脆用 APM 的 trace 采样在入口埋点。能主动说出"采样工具的原理性盲区"比背一堆命令更能证明实战经验。
