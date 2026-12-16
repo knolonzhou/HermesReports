@@ -4,6 +4,7 @@
 
 | 日期 | 论文 | Venue / 来源 | 关键词 |
 |---|---|---|---|
+| 2026-12-17 | [JiT-World: AI 用"2D 框"当接口，让游戏世界边走边长出来](2026-12-17-jit-world-agentic-world-model-2d-boxes.md) | arXiv 2612.22951 · HF Daily Papers 12-16 当日第 2 · 开源项目+论文对照（TencentARC/JiT-World，Apache-2.0，含 LoRA 权重）· 腾讯 ARC Lab+浙大+南大 | Agentic 世界模型、2D 盒子接口、即时世界构建、画面外持久动态、NPC 写行为程序、位姿检索视觉历史、vs 粗糙网格省 11.43× token、IoU 0.691 第一、MiniMax-H3+DMD 4 步蒸馏 |
 | 2026-12-16 | [CAMEL 框架技术报告：多智能体系统的"操作系统"，想找出 Agent 界的 Scaling Law](2026-12-16-camel-framework-multi-agent-scaling-infrastructure.md) | arXiv 2612.18082 · HF Daily Papers 12-15 热榜（34 赞）· 开源项目+论文对照（camel-ai/camel，18.1k star，Apache-2.0）· CAMEL-AI.org+牛津/斯坦福/KAUST/北大等 166 作者 | Workforce 动态多智能体编排、异步任务通道、Agent as MCP、浏览器/终端工具链、RL 环境解耦、30+ 基准、Terminal Bench 46.5% 第一、GAIA 69.7 超 OpenAI Deep Research |
 | 2026-12-15 | [Qwen-Image-2.1: 通用、快、强的开源图像生成基座（7B 统一文生图/编辑/透明图）](2026-12-15-qwen-image-2.1-general-fast-strong-open-image-foundation.md) | arXiv 2612.18943 · HF Daily Papers 12-14 当日最高票（2.35k）· HN 740 分 · 开源项目+论文对照（QwenLM/Qwen-Image-2.1）· 阿里 Qwen 团队 | 潜空间对齐 RGB/RGBA VAE、混合粒度因果注意力、时间步不变前缀 KV 缓存 6.7×、解耦后训练+锚点 on-policy 蒸馏、LMArena 开源双第一、7B |
 | 2026-12-14 | [PyRUA-Coder 1.0: 实时开放世界机器人智能体（写代码代替思维链）](2026-12-14-pyrua-coder-residual-context-robot-agent.md) | arXiv 2612.17172 · HF Daily Papers 12-13 热榜（95 票，当日第 2）· 开源项目+论文对照（DAGroup-PKU/PyRUA-Lean Coder 分支，Apache-2.0）· 北大 DAGroup+NVIDIA+Magenta Labs | Code-as-Action、RCR 残差上下文推理、残差上下文蒸馏、统一 harness+身体卡、finish 自主喊停奖励、纯仿真训练零样本上真机、18-45× 省 token、0.91s/回合 |
