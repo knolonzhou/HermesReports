@@ -41,6 +41,9 @@
 - [Q109. Arthas 是怎么"钻"进正在运行的 JVM 的？Java Agent 与 Instrumentation：premain/agentmain 双路径与字节码改写（实测）](#q109)（📅2026-12-16 ⭐4）
 - [Q110. Spring Boot 冷启动太慢？AppCDS 凭什么跳过类加载大头——三步流程与实测 3.8 倍提速](#q110)（📅2026-12-16 ⭐4）
 - [Q111. 生产不能加日志，怎么"看见"热点方法、分配源和去优化？JFR 的事件模型与开销账（实测三类事件）](#q111)（📅2026-12-16 ⭐4）
+- [Q112. ThreadPoolExecutor 用一个 int 同时管"状态+线程数"？ctl 位打包、execute 与 submit 异常处理差异、shutdown 与 shutdownNow 本质区别（实测）](#q112)（📅2026-12-17 ⭐5）
+- [Q113. StampedLock 的乐观读凭什么比 ReadWriteLock 快一个数量级？实测 RRWL 229ms vs 乐观读 26ms + 三个生产大坑](#q113)（📅2026-12-17 ⭐4）
+- [Q114. ForkJoinPool 的工作窃取到底怎么"偷"？parallelStream 阻塞 IO 拖垮公共池——ManagedBlocker 与虚拟线程的解法（实测）](#q114)（📅2026-12-17 ⭐4）
 
 
 ### 并发（JMM/锁/AQS/虚拟线程/线程池）
@@ -7244,3 +7247,199 @@ graph TD
 **「追问陷阱」**
 1. **"JFR 和 async-profiler 有什么区别？都采样，用哪个？"** —— 采样机制类似但定位不同：async-profiler 走 `AsyncGetCallTrace` + perf_events，能做**CPU/alloc/lock 火焰图**、精度更高（可抓 JIT 内联帧、能配 `-e` 硬件事件如 cache-miss），但它是外部 agent、要 attach、输出是火焰图不是一堆结构化事件；JFR 是 JVM 内建，**除了 CPU 采样还带 100+ 种语义事件**（GC 各阶段耗时、编译、类加载、socket 读写、锁竞争、堆配置变化），并且可以常开留现场。实战答法：**要"为什么慢"的全景和事后追溯用 JFR；要精确到某函数的 CPU 火焰图或 cache 行为用 async-profiler**（顺带一提：async-profiler 能直接输出 jfr 格式，两者分析工具链可以打通，用 JMC 打开 ap 的火焰图）。
 2. **"采样会不会漏掉短命线程/短方法？"** —— 会，这是所有采样式工具的**采样偏差**：周期采样（默认 10ms 级）看不到执行 <1ms 的方法，也看不到采样间隔之间生灭的线程；高频短调用要靠"次数多所以总会被采到"来体现，而**偶发的一次性慢操作几乎必然漏**。对策：这类问题用**瞬时事件**而不是采样事件（如 `jdk.SocketWrite`、`jdk.JavaMonitorWait` 带阈值，超阈值就必记）；或者干脆用 APM 的 trace 采样在入口埋点。能主动说出"采样工具的原理性盲区"比背一堆命令更能证明实战经验。
+
+---
+
+<a id="q112"></a>
+
+### Q112. ThreadPoolExecutor 用一个 int 同时管"状态+线程数"？讲讲 ctl 位打包、execute 与 submit 的异常处理差异、shutdown 与 shutdownNow 的本质区别（实测）（🏷并发 📅2026-12-17 ⭐难度5）
+
+**「考察点」** 是否读过 ThreadPoolExecutor 源码关键路径——ctl 的位打包设计动机、任务异常的真实去向（工作线程死亡与替换机制）、两种关闭语义对存量任务的处理差异。
+
+**「参考答案」**
+
+**基础答案**：三句话概括——①线程池把"运行状态"和"工作线程数"塞进**同一个 AtomicInteger（叫 ctl）**里，高 3 位存状态、低 29 位存线程数，这样一次 CAS 就能原子地同时修改两者；②`execute()` 提交的任务如果抛未捕获异常，**异常直接打到 stderr、当前工作线程死亡、池会补一个新线程**；`submit()` 提交的同样异常会被包进 FutureTask **静默吞掉**，只有调 `future.get()` 时才以 `ExecutionException` 抛出，且线程不死；③`shutdown()` 是"温和关闭"——拒收新任务，但**队列里的存量任务和正在跑的任务都会执行完**；`shutdownNow()` 是"强制关闭"——中断正在执行的线程、**清空并返回队列中未执行的任务列表**。
+
+**深入原理**：
+
+**1. ctl 位打包：为什么要挤在一个 int 里？**
+
+```java
+private final AtomicInteger ctl = new AtomicInteger(ctlOf(RUNNING, 0));
+private static final int COUNT_BITS = Integer.SIZE - 3;        // 29
+private static final int CAPACITY   = (1 << COUNT_BITS) - 1;   // 536,870,911
+private static final int RUNNING    = -1 << COUNT_BITS;        // 111...（高3位）
+private static final int SHUTDOWN   =  0 << COUNT_BITS;        // 000...
+private static final int STOP       =  1 << COUNT_BITS;
+private static final int TIDYING    =  2 << COUNT_BITS;
+private static final int TERMINATED =  3 << COUNT_BITS;
+```
+
+设计动机：线程池的核心竞态是"**判断状态**和**修改线程数**必须是一个原子动作"。设想 execute() 时：先看池是否 RUNNING → 再 CAS 增加 workerCount。如果状态和计数是两个变量，中间可能被 shutdown() 插队——你在"检查通过后、计数增加前"这一瞬间池已关闭，就会向一个关闭的池里成功塞任务。位打包后，`addWorker` 里的 CAS 循环每次重读 ctl 都同时拿到 (状态, 线程数) 的一致快照，`isRunning(c)` 判断和 CAS 失败重试天然原子。状态值刻意设计成**数值递减**（RUNNING=-1<<29 最小，TERMINATED 最大），所以 `c < SHUTDOWN` 一个比较就等价于"是否 RUNNING"。代价是线程数上限被压到 2^29-1 ≈ 5.3 亿——工程上完全够用。
+
+**2. 状态机流转**（Mermaid）：
+
+```mermaid
+stateDiagram-v2
+    [*] --> RUNNING : new ThreadPoolExecutor()
+    RUNNING --> SHUTDOWN : shutdown()<br/>不收新任务,存量跑完
+    RUNNING --> STOP : shutdownNow()<br/>不收新任务,中断+清队列
+    SHUTDOWN --> STOP : shutdownNow()
+    SHUTDOWN --> TIDYING : 队列空 && workerCount==0
+    STOP --> TIDYING : workerCount==0
+    TIDYING --> TERMINATED : terminated()钩子执行完
+```
+
+怎么读这张图：SHUTDOWN 状态下 `execute()` 还会接收任务当且仅当"队列非空时"（准确说是 workQueue 未满时仍可入队，见 `isShutdown` 分支的判断）——这就是为什么 shutdown 后紧接着提交任务可能不抛 RejectedExecutionException 却也没执行新任务的迷惑现象来源之一；而 TIDYING→TERMINATED 之间会调用可覆写的 `terminated()` 钩子，这是"等池完全终止"的挂载点（`awaitTermination` 等的就是 TERMINATED）。
+
+**3. execute 的异常路径：为什么线程会死又会被替换？**
+
+`runWorker()` 的核心循环里，`task.run()` 抛出的异常**不被捕获**（只捕获 Throwable 后 `processWorkerExit` 时透传），一路冒出线程的 run 方法 → 触发线程的 UncaughtExceptionHandler（默认打 stderr）→ **这条平台线程死亡**。runWorker 的 finally 里调用 `processWorkerExit(w, completedAbruptly=true)`，其中会检查池状态并调用 `addWorker(null, false)` **补一个新线程**维持并行度。这就是实测里 worker-1 → worker-2 换名的原因。
+
+而 `submit()` 内部把 Runnable/Callable 包成 `FutureTask`，其 `run()` 里 `try { c.call() } catch (Throwable ex) { setException(ex) }`——异常被存进 outcome 字段，**永远到不了线程的 UncaughtExceptionHandler**，线程正常回到 getTask() 等下一个任务。这是"submit 吞异常"事故的根源：不用 `future.get()` 就等于异常黑洞。生产实践：要么统一用 execute + 自定义 ThreadFactory 设置 UncaughtExceptionHandler，要么覆写 `afterExecute(Runnable r, Throwable t)` 钩子（注意 submit 路径下 t 恒为 null，要从 `((Future<?>)r).get()` 里挖）。
+
+**4. shutdown vs shutdownNow 的机制差异**：
+
+- `shutdown()`：CAS 状态 RUNNING→SHUTDOWN，然后对**所有空闲 worker 发中断**（interruptIdleWorkers）——中断的目的是让阻塞在 `workQueue.take()` 的线程醒来，发现状态已变、走退出流程。**正在执行任务的线程不被打扰**，队列任务照常消费。
+- `shutdownNow()`：状态直接推到 STOP，**对所有 worker（含正在干活的）发中断**，并 `drainQueue()` 一次性把队列剩余任务取出作为返回值。正在执行的任务能否停下取决于它**是否响应中断**——纯 CPU 死循环不检查 interrupt 标志就停不下来，这是 shutdownNow "不保证真正停止"的原因（Javadoc 明说）。
+
+**实测验证**（JDK 25，本机运行输出）：
+
+```
+== ctl 位打包 ==
+COUNT_BITS=29 CAPACITY=536870911
+ctl=0xE0000005 -> runState=-1 workerCount=5   （RUNNING+5线程，一次CAS同时改两字段）
+ctl=0x00000003 -> runState=0  workerCount=3   （SHUTDOWN+3线程）
+ctl=0x20000000 -> runState=1  workerCount=0   （STOP+0线程）
+
+== execute 抛异常 ==
+任务1 由 worker-1 执行
+Exception in thread "worker-1" java.lang.RuntimeException: boom-from-execute
+    at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(...)
+任务3 由 worker-2 执行(线程已换人!)
+completedTaskCount=3
+
+== submit 抛异常 ==
+stderr 无输出，线程未替换
+f.get() 才抛出: java.lang.RuntimeException: boom-from-submit
+
+== shutdown vs shutdownNow ==
+shutdown:    5 个存量任务全部打印 ok
+shutdownNow: 1 个任务被打断, 返回被丢弃的队列任务数 = 4
+```
+
+**「追问陷阱」**
+1. **"shutdown 之后 submit 新任务会怎样？"**——走 `reject()` 抛 RejectedExecutionException（SHUTDOWN 状态不再接受新任务，`execute` 开头 `isRunning(c) && workQueue.offer(command)` 与 `addWorker` 两条路都判掉）。追问到 **shutdownNow 的返回值你打算怎么处理**才是实战分水岭：那 4 个被丢弃的任务是生产事故的重灾区——正确姿势是记录日志 + 持久化补偿（重新入 MQ / 写库标记待重试），而不是直接扔掉。
+2. **"为什么 ctl 用 AtomicInteger 而不是两个 volatile 字段？"**——见上文原子性论证；可反问式加分：JDK 里另一个类似技巧是 ConcurrentHashMap 的 sizeCtl / 1.8 的 baseCount+CounterCell，都是"把多个必须一致变更的量合并或用分段降低争用"的思路。若面试官继续问"那线程数超了 CAPACITY 怎么办"——`addWorker` 里 `wc >= CAPACITY` 直接返回 false，池不再扩，任务按拒绝策略处理。
+
+---
+
+<a id="q113"></a>
+
+### Q113. StampedLock 的乐观读凭什么比 ReadWriteLock 快一个数量级？实测 RRWL 229ms vs 乐观读 26ms——顺便讲清它的三个生产大坑（不可重入/不支持 Condition/非对称解锁）（🏷并发 📅2026-12-17 ⭐难度4）
+
+**「考察点」** 是否理解读多写少场景下锁的性能瓶颈来源（读锁本身也要 CAS），StampedLock 乐观读"零争用"的本质，以及为什么它至今不是 ReentrantReadWriteLock 的无脑替代品。
+
+**「参考答案」**
+
+**基础答案**：`ReentrantReadWriteLock` 的读锁虽然允许并发读，但**每次加读锁/解读锁都要对 state 做 CAS**（state 高 16 位是读锁持有计数，多线程同时改必然产生缓存行争用），读并发越高这个争用越贵。`StampedLock` 提供第三种模式——**乐观读（tryOptimisticRead）**：它根本不加锁，只是返回一个"版本邮戳"（stamp，内含版本号），你把数据读到本地变量后调 `validate(stamp)` 检查期间有没有发生过写；没发生就直接用（全程**零 CAS、零内存屏障级的写操作**），发生了再退化成悲观读锁重读。读多写少的场景下大部分乐观读一次通过，这就是快一个数量级的来源。
+
+**深入原理**：
+
+**1. 乐观读为什么不需要内存屏障也能"安全"？**
+
+关键认知：乐观读**不安全**——不加锁读非 volatile 字段，理论上可能读到撕裂/过期值（比如 long 的两半、或写了一半的对象）。StampedLock 的设计是把安全性责任转嫁给使用模式：**先读进局部变量副本，再 validate**。validate 内部会加一个 `LoadLoad` 屏障（`VarHandle.loadFence`）保证"读数据"发生在"读版本号"之前不被重排；若期间有写锁被释放过，版本号必然变化 → validate 返回 false → 丢弃脏副本、加悲观读锁重读。所以正确姿势是固定模板：
+
+```java
+long stamp = sl.tryOptimisticRead();
+double x = point.x, y = point.y;   // 必须读成局部副本！
+if (!sl.validate(stamp)) {          // 期间发生过写？
+    stamp = sl.readLock();
+    try { x = point.x; y = point.y; }
+    finally { sl.unlockRead(stamp); }
+}
+// 用 x, y（此时保证是一致快照）
+```
+
+反面案例：拿乐观读的 stamp 去"直接返回对象引用"再慢慢用——validate 之后对象还可能被写，副本原则被破坏。
+
+**2. stamp 本身编码了什么？** 一个 long：低位是版本号（writer sequence），高位区分锁模式。`tryOptimisticRead` 返回的 stamp 若为 0 表示当时有写锁持有（乐观读直接失败）。**unlock 系列方法必须传入对应模式的方法解对应的锁**：`unlockRead(stamp)` / `unlockWrite(stamp)` 不能混用，也不支持"先拿读锁后升级成写锁"的自动升级——但提供显式的 `tryConvertToWriteLock(stamp)` 尝试转换（转换失败返回 0，需自己释放再重拿）。
+
+**3. 三个生产大坑**（这也是它没取代 RRWL 的原因）：
+
+| 坑 | 表现 | 对策 |
+|---|---|---|
+| **不可重入** | 持写锁的线程再调 `writeLock()` → **永久自死锁**，且 jstack 检测不出（不是 monitor 死锁，是单线程等自己） | 代码审查 + 递归路径改用 `tryWriteLock` 超时版；实测 `tryWriteLock(200ms)` 重入返回 stamp=0 |
+| **不支持 Condition** | 没有 `newCondition()`，无法做等待/通知 | 需要条件队列就别选它，回 ReentrantLock |
+| **中断语义分裂** | `readLock()`/`writeLock()` 阻塞时**不响应中断**（内部吞掉 interrupt 继续自旋，可能导致 interrupt 状态丢失后线程卡死）；要响应必须用 `readLockInterruptibly()` | 有取消需求的场景一律用 xxxInterruptibly 变体 |
+
+**实测数据**（JDK 25，2 核容器，6 读线程 × 30 万轮，共享 double[2] 读求和）：
+
+```
+synchronized                    37 ms
+ReentrantReadWriteLock         229 ms   ← 读锁 CAS 争用，6线程挤一个 state
+StampedLock.tryOptimisticRead   26 ms   ← 乐观读路径全程无 CAS，比 RRWL 快 8.8 倍
+```
+
+解读：①RRWL 比 synchronized 还慢 6 倍——读锁 state 是**全线程争用的单一 CAS 点**，而 synchronized 的偏向/轻量级路径在无写竞争时反而便宜（本例读区间极短，锁膨胀不起来）；②乐观读连 synchronized 都比过了，因为它**读路径上一次 CAS 都没有**。这个"RRWL 在极短读区间高并发下反被 synchronized 吊打"的现象本身就是高频面试加分点。
+
+**「追问陷阱」**
+1. **"乐观读期间写线程会发生什么？会被阻塞吗？"**——不会。乐观读对写线程**完全透明**（它没在任何队列里登记），写照常进行——这正是乐观读便宜的原因，也是它只保证"读瞬间的一致性快照"而不提供隔离级别的原因。若面试官引申"这像数据库的什么"——MVCC 快照读 /乐观并发控制（OCC），validate 失败重试 ≈ 事务冲突回滚重做。
+2. **"StampedLock 支持公平模式吗？写饥饿怎么防？"**——不支持公平模式配置，但它内部写锁优先于排队中的悲观读（乐观读不算排队）；持续乐观读不会饿死写者（写锁照常能拿），真正的饥饿场景是**持续悲观读锁**——那和 RRWL 非公平模式同病。能说出"StampedLock 没有公平性选项"这一细节，比背 API 列表可信得多。
+
+---
+
+<a id="q114"></a>
+
+### Q114. ForkJoinPool 的工作窃取到底怎么"偷"？为什么 parallelStream 里做阻塞 IO 会拖垮整个 JVM 的公共池——ManagedBlocker 和虚拟线程分别怎么解（实测）（🏷并发 📅2026-12-17 ⭐难度4）
+
+**「考察点」** 是否理解 ForkJoinPool 的双端队列调度模型、commonPool 的全局共享风险（parallelStream / CompletableFuture 默认执行器都是它）、以及阻塞任务在 CPU 并行度池里的饥饿放大效应与两条逃生通道。
+
+**「参考答案」**
+
+**基础答案**：ForkJoinPool 给**每个工作线程配一个双端队列（deque）**：线程把自己 fork 出来的子任务 `push` 到**自己队列的尾部**，执行时从**尾部** `pop`（LIFO，缓存友好）；空闲线程则随机挑一个受害者，从它队列的**头部** `poll` 任务（FIFO，偷到的都是大块任务，减少偷的频率）。头尾分离让"自己干活"和"别人偷活"大多数时候不争同一端，CAS 冲突极低。`parallelStream()`、不带 executor 的 `CompletableFuture.supplyAsync()` 都跑在**全 JVM 共享的 commonPool**上，其并行度默认 = CPU 核数 − 1；往里塞阻塞 IO 任务，线程被占住后**池不会自动扩容**，其他所有用 commonPool 的代码（包括不相关的第三方库）一起被饿死。
+
+**深入原理**：
+
+**1. 为什么是 LIFO 自取 + FIFO 被偷？** 分治任务越晚 fork 的越小（递归到叶子附近）。自己从尾部拿小任务→高频但每次快、且刚 fork 的数据还在 L1/L2 缓存；小偷从头部拿最老最大的任务→一次偷一大块可以拆很久，偷的频率低。两端物理分离 + WorkQueue 里 scan/poll 的 CAS 只在冲突时重试，这就是工作窃取调度的精髓。
+
+**2. 阻塞饥饿的放大效应**（实测，本机 2 核 → commonPool 并行度 = 1）：
+
+```
+commonPool 并行度 = 1 (CPU核数-1, 本机 2 核)
+parallelStream 里 4 批 × 每批 sleep(1s) 任务 → 总耗时 4006 ms   ← 完全串行
+同样任务量用虚拟线程池 newThreadPerTaskExecutor          → 总耗时 1016 ms   ← 全部并行
+```
+
+关键机制：ForkJoinPool 的设计假设是"任务都是 CPU 密集、短小、可分治的"，**线程 sleep/阻塞时它不会像 ThreadPoolExecutor 那样按队列积压扩容**——工作线程阻塞 = 该并行度槽位消失。并行度 1 的机器上一个 sleep 任务就让全 JVM 的 parallelStream 停摆；生产上更隐蔽的事故形态是：某个库在 commonPool 里跑阻塞 HTTP 调用，你发现自己的 `parallelStream` 数据聚合突然从 100ms 变成 30s——排查半天发现在自己代码之外。
+
+**3. 两条逃生通道**：
+
+- **ManagedBlocker（JDK 7 就有的正统解法）**：在 ForkJoin 任务内部要阻塞时，向池"报备"。池调用 `ForkJoinPool.managedBlock(blocker)` 时会检查当前并行度是否够用，不够就**临时孵化一个补偿线程（compensation thread）**顶上，保证 CPU 并行度不因阻塞而下降。实测：并行度 1 的 commonPool 提交 3 个信号量阻塞任务后，`getPoolSize()` 涨到 4（1 正常 + 3 补偿）。适合"必须在 ForkJoin 里阻塞"的场景（如 CompletableFuture 的 join 底层就用了它）。
+- **虚拟线程（JDK 21+ 的现代解法）**：阻塞的虚拟线程会被**从载体线程（carrier thread）上卸载**（unmount），载体立刻回去跑别的虚拟线程——阻塞不再占用任何 OS 线程，天然免疫这个问题。IO 密集任务直接 `Executors.newVirtualThreadPerTaskExecutor()`，别再碰 commonPool。（参见 Q39 虚拟线程的 mount/unmount 机制。）
+
+**4. 实践守则**：①parallelStream 只做**纯 CPU、无阻塞**的计算，且数据量够大（小集合上并行调度开销反超收益）；②任何 IO/阻塞调用需要异步时，**显式传自己的线程池**给 CompletableFuture，别用默认 commonPool；③需要调 commonPool 并行度用 `-Djava.util.concurrent.ForkJoinPool.common.parallelism=N`（全局生效，慎用）或把 parallelStream 包在自定义 ForkJoinPool 里提交（`customPool.submit(() -> list.parallelStream()...).get()`——stream 会尊重执行它的池）。
+
+**RecursiveTask 标准写法**（实测 800 万元素求和，4 worker 全部参与，结果与串行一致）：
+
+```java
+class SumTask extends RecursiveTask<Long> {
+    static final int THRESHOLD = 100_000;
+    protected Long compute() {
+        if (hi - lo <= THRESHOLD) { /* 直接循环求和 */ }
+        int mid = (lo + hi) >>> 1;
+        SumTask left = new SumTask(a, lo, mid);
+        left.fork();                                  // 左半推入队列让别人偷
+        long r = new SumTask(a, mid, hi).compute();   // 右半自己算（别再 fork，省一次调度）
+        return left.join() + r;
+    }
+}
+// 输出: sum=23999997 expect=23999997 match=true
+// 参与线程: [ForkJoinPool-1-worker-1..4]  ← 4个worker都偷到了活
+```
+
+注意 "fork 一半 + compute 另一半" 是官方推荐姿势：两半都 fork 再双双 join 会平白多一层调度；join 的顺序也应该是**后 fork 的先 join**（本例先 compute 右半再 join 左半），因为左半更可能已被偷走执行完。
+
+**「追问陷阱」**
+1. **"工作窃取和 ThreadPoolExecutor 的共享队列模型，各自优劣？"**——TPE 所有线程抢**一个共享 BlockingQueue**：实现简单、任务顺序大体 FIFO，但高并发下取任务是一个热点争用点；FJP 每线程私有队列 + 窃取：几乎无争用、缓存局部性好、天然适配分治，但**任务完成顺序不可预测**且不适合阻塞型任务。一句话结论：吞吐敏感的 CPU 分治用 FJP，常规业务异步用 TPE，阻塞 IO 用虚拟线程。
+2. **"commonPool 并行度为什么是核数−1？单核机器上会怎样？"**——减 1 是给主线程留位置（主线程调用 parallelStream 时自己也是干活的一员，ForkJoinPool 的 `ForkJoinWorkerThread` 之外主线程会以"外部提交者"身份参与执行）。**单核机器上并行度算出 0，commonPool 会退化为并行度 1**（JDK 强制最小值）——容器里 CPU limit 设成 1 核时 parallelStream 实际完全串行还白付调度开销，这是容器化部署的经典暗坑（可用 `-XX:ActiveProcessorCount` 或显式 parallelism 修正）。
