@@ -4,6 +4,7 @@
 
 | 日期 | 论文 | Venue / 来源 | 关键词 |
 |---|---|---|---|
+| 2026-12-19 | [ESPA/LUMI: 把 1.6 万亿参数大模型塞进笔记本（本地优先的个人助手全栈）](2026-12-19-espa-trillion-param-on-device-assistant.md) | arXiv 2612.29160 技术报告 · HF Daily Papers 12-18 榜首（58 票）· 开源项目+论文对照（DAGroup-PKU/ESPA，核心引擎二进制分发）· 北大 DAGroup+Monash+UCSB | 包含式三级专家缓存（SSD/内存/显存）、24GB 显存跑 1.6T、iPhone 跑 748B、CUDA Graph 回放、Log-Structured Context 追加式日志、迟滞裁剪、RoPE KV 搬家、抽取式折叠、FusedSearch 单次调用、bit-exact、出网审批 |
 | 2026-12-18 | [PixVerse-Omni: 一个模型扛下 90 秒 2K 有声视频（全模态视频工厂）](2026-12-18-pixverse-omni-unified-av-video-generation.md) | arXiv 2612.25958 · HF Daily Papers 12-15 热榜（53 赞）· 仓库仅 README（代码未放出）· PixVerse Research+北大 DAGroup | 全模态视频生成、Flow 自适应稀疏注意力 99%、Pix-MoE、NVFP4 敏感度分级量化、服务成本降 60%、AA 榜 Elo 1209、V-Pitfalls 自建物理基准 |
 | 2026-12-17 | [JiT-World: AI 用"2D 框"当接口，让游戏世界边走边长出来](2026-12-17-jit-world-agentic-world-model-2d-boxes.md) | arXiv 2612.22951 · HF Daily Papers 12-16 当日第 2 · 开源项目+论文对照（TencentARC/JiT-World，Apache-2.0，含 LoRA 权重）· 腾讯 ARC Lab+浙大+南大 | Agentic 世界模型、2D 盒子接口、即时世界构建、画面外持久动态、NPC 写行为程序、位姿检索视觉历史、vs 粗糙网格省 11.43× token、IoU 0.691 第一、MiniMax-H3+DMD 4 步蒸馏 |
 | 2026-12-16 | [CAMEL 框架技术报告：多智能体系统的"操作系统"，想找出 Agent 界的 Scaling Law](2026-12-16-camel-framework-multi-agent-scaling-infrastructure.md) | arXiv 2612.18082 · HF Daily Papers 12-15 热榜（34 赞）· 开源项目+论文对照（camel-ai/camel，18.1k star，Apache-2.0）· CAMEL-AI.org+牛津/斯坦福/KAUST/北大等 166 作者 | Workforce 动态多智能体编排、异步任务通道、Agent as MCP、浏览器/终端工具链、RL 环境解耦、30+ 基准、Terminal Bench 46.5% 第一、GAIA 69.7 超 OpenAI Deep Research |
