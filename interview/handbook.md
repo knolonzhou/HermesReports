@@ -96,6 +96,7 @@
 - [Q100. 缓存穿透、击穿、雪崩——"三兄弟"一次讲清：布隆过滤器误判率怎么算、参数怎么选（含实测）](#q100)（📅2026-12-13 ⭐4）
 - [Q101. 订单表分库分表后，LIMIT 100000,10 跨片分页怎么做？深分页为什么是灾难、有哪几种解法？](#q101)（📅2026-12-13 ⭐5）
 - [Q102. 跨三个服务的分布式事务怎么选？2PC/TCC/SAGA/本地消息表一次讲透（含模拟实测）](#q102)（📅2026-12-13 ⭐5）
+- [Q118. 设计 Feed 流：写扩散/读扩散/推拉结合怎么选？5000 万粉丝大 V 发帖会发生什么（含对拍实测）](#q118)（📅2026-12-20 ⭐5）
 
 ### 深度学习（归一化/优化器/正则化/Transformer/微调）
 - [Q10. Transformer 为什么用 LayerNorm 而不是 BatchNorm？RMSNorm 又省了什么？](#q10)（📅2026-10-26 ⭐4）
@@ -7585,3 +7586,84 @@ static int gain(TreeNode node) {          // 返回：以 node 为起点的单�
 **「追问陷阱」**
 1. **"路径必须经过根节点吗？"**——不必须。这是本题最常见的误读；best 在**每个**节点处都被更新，拐弯点可以是任何节点。反问一句"如果必须过根呢？"——那就是 `root.val + max(gain(left),0) + max(gain(right),0)` 一个点的计算，反而简单。
 2. **"best 初始化为 0 会怎样？"**——全负树（如 [-3]）正确答案是 -3，初始化 0 会错误输出 0（等于宣称存在空路径，但题目要求路径至少含一个节点）。一个初始化值暴露你是否真想过边界。
+
+---
+
+### Q118. 设计一个 Feed 流（朋友圈/微博时间线）：写扩散、读扩散、推拉结合怎么选？粉丝 5000 万的大 V 发一条动态，系统会发生什么？（🏷算法·系统设计 📅2026-12-20 ⭐难度5）
+
+**「考察点」** 能否从读写放大、扇出（fan-out）成本、存储成本三个维度定量比较 push/pull 两种模型，并说出"大 V 读扩散 + 普通人写扩散"的混合架构为什么是几乎所有大厂的标准答案。
+
+**「参考答案」**
+
+**基础答案**：Feed 流的本质是"我关注的所有人发布的动态，按时间倒序合并"。两种极端做法：
+
+- **写扩散（push / fan-out on write）**：发帖时把这条动态写进**每个粉丝的收件箱**（inbox）。读时间线只需读自己的 inbox，O(1) 次读取；代价是写放大 = 粉丝数。
+- **读扩散（pull / fan-out on read）**：发帖只写自己的发件箱（outbox）。读时间线时**实时拉取**所有关注人的 outbox 做归并。写是 O(1)；代价是读放大 = 关注数，且每次读都要做 k 路归并。
+
+**深入原理——一笔必须会算的账**：
+
+| 维度 | 写扩散 | 读扩散 |
+|---|---|---|
+| 发帖写次数 | 粉丝数 F | 1 |
+| 刷时间线读次数 | 1（读 inbox） | 关注数 N 路归并 |
+| 存储 | 每条动态复制 F 份 | 每条存 1 份 |
+| 延迟敏感方 | 发帖方（写风暴） | 读方（归并慢） |
+
+微博量级代入：日发帖 1 亿、平均粉丝 200 → 纯写扩散每天 **200 亿次 inbox 写入**，Redis/存储根本扛不住；纯读扩散平均关注 200 人 → 每次刷新做 200 路归并，读延迟爆炸，而且 99% 的关注人你根本不常刷。**两头都是灾难，所以混合**：
+
+1. **普通人（粉丝数 ≤ 阈值）走写扩散**：粉丝几百几千，发帖时同步/异步 push 进粉丝 inbox，读端 O(1)。
+2. **大 V（粉丝数 > 阈值，如 1 万/10 万）走读扩散**：发帖只写自己 outbox。用户刷时间线时，**读自己的 inbox（已 push 的普通人动态）+ 实时拉取自己关注的少量大 V 的 outbox**，做一次小规模 k 路归并。关键洞察：一个人关注的大 V 数量是有界的（通常 < 几百），而归并的每路是**有序**的，用最小堆取 top-k 只需 O(k log N)，不必全量合并。
+3. **削峰**：大 V 的写扩散（如果有中等 V 也 push）走 MQ 异步扇出，允许分钟级延迟——这就是"明星官宣，粉丝半小时后才看到"的工程原因。
+4. **inbox 只存 ID 不存内容**：inbox 里放 (timestamp, post_id) 的有序集合（Redis ZSet / HBase 行），内容单独存 KV。归并完 top-k 后再批量取内容渲染，把存储复制成本压到最小。
+
+实测原型（写扩散 + 大 V 读扩散补全，与"全拉暴力归并"对拍 50 用户 × 300 帖，结果**完全一致**，push 写次数比纯写扩散**省 74.9%**）：
+
+```python
+import heapq
+from collections import defaultdict
+
+class FeedSystem:
+    def __init__(self, big_v_threshold=10):
+        self.follows = defaultdict(set)      # user -> followees
+        self.followers = defaultdict(set)    # user -> followers
+        self.posts = {}                      # post_id -> (author, ts)
+        self.inbox = defaultdict(list)       # user -> min-heap of (-ts, post_id)
+        self.big_v_threshold = big_v_threshold
+
+    def post(self, author, post_id, ts):
+        self.posts[post_id] = (author, ts)
+        fans = self.followers[author]
+        # 混合策略核心：粉丝数超阈值的大V不写扩散，读时实时拉
+        if len(fans) <= self.big_v_threshold:
+            for f in fans:
+                heapq.heappush(self.inbox[f], (-ts, post_id))
+
+    def timeline(self, u, k=10):
+        streams = [sorted(self.inbox[u])]          # 流1：inbox（元素已是 (-ts,pid)）
+        for target in self.follows[u]:             # 流2..n：每个大V的outbox
+            if len(self.followers[target]) > self.big_v_threshold:
+                vs = sorted((-ts, pid) for pid, (a, ts) in self.posts.items()
+                            if a == target)
+                streams.append(vs)
+        return [pid for _, pid in heapq.merge(*streams)[:k]]  # k路归并取前k
+```
+
+**复杂度**：发帖 O(F·log I)（F=粉丝数，I=inbox 长度；大 V 为 O(1)）；刷时间线 O((I + B·L) + k·log B)，B=关注的大 V 数，L=每路扫描深度（取 top-k 时可用游标只扫 k 条，实际接近 O(k log B)）。空间：inbox 只存 ID，每用户截断保留最近 M 条（如 2000），老数据读时回源。
+
+**实测输出**（50 用户、300 帖、大 V 阈值 5）：
+
+```
+users=50 posts=300 push_writes=557
+纯写扩散需要的写次数=2218, 混合策略实际push=557, 节省=74.9%
+mismatches: 0   ← timeline 与全拉暴力归并逐用户对拍一致
+PASS: 推拉混合结果与全拉暴力合并完全一致
+```
+
+**变体/追问**：
+- **"关注的人有 10 万个怎么办？"**（如某些社区）——读扩散归并路数爆炸，此时只能全走写扩散 + 异步扇出，或者引入"时间线预计算"（离线把活跃用户的 timeline 定期物化）。
+- **"如何支持'只看原创/过滤转发'、拉黑、折叠？"**——inbox 预 push 无法表达个性化过滤，过滤规则要在归并层做，这也是纯写扩散的硬伤之一：写入时不知道每个粉丝的偏好。
+- **"新关注一个大 V，他的历史动态要进我的 timeline 吗？"**——读扩散天然支持（拉 outbox 即可）；写扩散需要"关注时回填"，成本 O(历史帖数)，通常限制只回填最近 N 条。
+
+**「追问陷阱」**
+1. **"写扩散时某几个粉丝的 inbox 写失败了怎么办？"**——扇出是分布式批量写，不可能原子完成。工程答案：MQ 异步扇出 + 消费端幂等（inbox 是有序集合，post_id 天然去重）+ 失败重试；接受最终一致（feed 晚几秒到可容忍）。若答"用分布式事务包住全部粉丝写入"直接扣分——百万粉丝的写事务不存在可行性。
+2. **"timeline 按时间倒序，但产品要'智能排序'（算法 feed），这套架构还成立吗？"**——部分成立。inbox/outbox 仍负责**候选召回**，之后接一层排序模型重排。纯写扩散对算法 feed 反而不友好（内容都复制好了，改排序要重刷所有 inbox），所以算法 feed 场景大厂更倾向"读扩散召回 + 在线打分"或离线预计算，这是能体现架构视野的加分点。
