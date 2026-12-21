@@ -4,6 +4,7 @@
 
 | 日期 | 论文 | Venue / 来源 | 关键词 |
 |---|---|---|---|
+| 2026-12-22 | [Demystifying Thinking With Images: "用图像思考"到底在思考什么？](2026-12-22-demystifying-thinking-with-images.md) | arXiv 2612.12272 · HF Daily Papers 12-21 当日热榜第 1 · 开源项目+论文对照（Irisicy4/DemystifyingTWI）· UCSD+MBZUAI（据报道，未经证实） | TWI 系统性消融、裁剪图换黑图不掉分、分辨率差决定收益、grounding 滥用 61~74%、HART 指标打假（IoU 反降）、optional grounding 框图率 99.96%→61.92% 准确率 34.98%→41.74%、paired SFT 框图省一半 |
 | 2026-12-21 | [360°-JEPA: 1.5 GPU 小时教会平面视觉大模型看懂全景图](2026-12-21-360-jepa-latent-prediction-panorama.md) | arXiv 2612.22573 · HF Daily Papers 12-16 当日第 1（52 票）· HN 76 分有争论 · 开源项目+论文对照（DeepCybo-PhysAI/360-JEPA，1.07k star，代码+权重+PanoEnhance-10K 全放出）· 武汉大学+DeepCybo+中关村学院 | 全景 ERP 极区崩坏、物理光线闭式对应、跨坐标系 latent 预测、EMA 动量老师、可见光线预测贡献 +13.06、极区 mIoU 19.72→46.78、旋转 mIoU 28.88→46.69、深度 δ₁ +10.94、部署零开销、15/16 主干通用、缩放到 6.7B、360RepBench 14 赛道 |
 | 2026-12-20 | [ARC-AGI-3D: 从抽象目标出发的 3D 具身任务执行基准](2026-12-20-arc-agi-3d-abstract-goal-embodied-benchmark.md) | arXiv 2612.28817 · HF Daily Papers 12-19 当日最高票（80 票）· 开源项目+论文对照（Tulirous/ARC-AGI-3D）· Cardinal AI Lab+中科院深圳先进院 | 双指令抽象（标准/抽象砍 66.49% 槽位）、High-Level/Native 双控制赛道、能量预算、L4 紧急事件 4/240、VISTA 45.8% vs 人类 88.1%、harness>模型、RUA 快照/IK 接口 |
 | 2026-12-19 | [ESPA/LUMI: 把 1.6 万亿参数大模型塞进笔记本（本地优先的个人助手全栈）](2026-12-19-espa-trillion-param-on-device-assistant.md) | arXiv 2612.29160 技术报告 · HF Daily Papers 12-18 榜首（58 票）· 开源项目+论文对照（DAGroup-PKU/ESPA，核心引擎二进制分发）· 北大 DAGroup+Monash+UCSB | 包含式三级专家缓存（SSD/内存/显存）、24GB 显存跑 1.6T、iPhone 跑 748B、CUDA Graph 回放、Log-Structured Context 追加式日志、迟滞裁剪、RoPE KV 搬家、抽取式折叠、FusedSearch 单次调用、bit-exact、出网审批 |
