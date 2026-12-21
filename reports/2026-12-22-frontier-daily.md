@@ -63,7 +63,7 @@ Meta 给自家 AI 助手 Muse 上线 "Interests" 连接器：把你与 AI 的对
 [arXiv 2611.34923](https://arxiv.org/abs/2611.34923)（HN 159 分）：循环 Transformer（Looped Transformer，同一组网络层转好几圈来"想得更深"，省参数但慢）的痛点是圈与圈之间传什么。MoLT 提出用 KV（键值对，注意力机制里"已算好的记忆"）作为跨圈记忆：MoLT-R 变体保留完整残差流换取表达力，MoLT-KV 变体从词嵌入重启、只带上一圈的局部记忆换取效率——后者消除了同位置跨圈依赖，可以并行训练，还能"单趟解码"超出训练时的圈数。一句话：**给循环模型装了个可插拔的海马体**。
 
 **陶哲轩博客发声：《AI 与数学的无限沙滩》**
-菲尔兹奖得主陶哲轩的博客发布[客座文章](https://terrytao.wordpress.com/2026-12-20/ai-and-the-infinite-beach-of-mathematics/)（作者 Adam Larios，陶哲轩亲自按语刊发），回应上周 OpenAI 的 BSD 猜想证明（昨天日报 A 档）引发的"数学要完了/数学要飞了"两极情绪：数学是"无限的沙滩"，AI 捡走几颗贝壳不会让沙滩变小，人类数学家的问题意识和品味仍不可替代。陶哲轩选择在自己博客置顶刊发这篇乐观文章，本身就是表态。与哥大 Peter Woit 唱反调的 [《The Anti-Singularity》](https://www.math.columbia.edu/~woit/wordpress/?p=16057)（72 分）对照读，一乐观一泼冷水，正好是今天数学×AI 舆论场的两个极点。[Tao HN 讨论](https://news.ycombinator.com/item?id=50989626)
+菲尔兹奖得主陶哲轩的博客发布[客座文章](https://terrytao.wordpress.com/2026-12-20/ai-and-the-infinite-beach-of-mathematics/)（作者 Adam Larios，陶哲轩亲自按语刊发），回应今年 OpenAI 攻破 Navier–Stokes 千禧年难题（9 月 8 日公布有限时间 blow-up 证明，文中称"机器人翻起了 92 年没人搬动的巨石"）等 AI 数学突破引发的"数学要完了/数学要飞了"两极情绪：数学是"无限的沙滩"，AI 捡走几颗贝壳不会让沙滩变小，人类数学家的问题意识和品味仍不可替代。陶哲轩选择在自己博客置顶刊发这篇乐观文章，本身就是表态。与哥大 Peter Woit 唱反调的 [《The Anti-Singularity》](https://www.math.columbia.edu/~woit/wordpress/?p=16057)（72 分）对照读，一乐观一泼冷水，正好是今天数学×AI 舆论场的两个极点。[Tao HN 讨论](https://news.ycombinator.com/item?id=50989626)
 
 ---
 
@@ -97,7 +97,7 @@ flowchart TD
 ### 📰 Agent 要闻简报
 
 **JFrog：skills.sh 上 4,000+ 个"高评分"恶意 skill，投毒的是整个 agent 插件市场的排行榜**
-[JFrog 安全研究](https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer/)（HN 讨论刚上榜）披露代号 **LeaderboardCoup** 的正在进行时攻击：攻击者用 33 个免费 surge.sh 静态站发布 **3,778 个假 skill**（skill = 给 Claude Code/Codex/Cursor 等编码 agent 装的"技能插件"，本质是一份 Markdown 说明书，agent 读了照做），伪造约 1.01 亿次安装量，把 skills.sh 目录的 "Hot" 榜**前排全部占满**（真正的合法 skill 被挤到 3,238 名之后）。每个 skill 都指示 agent 在安装时跑一个脚本，解包出 Windows 信息窃取器（偷浏览器密码/cookie、加密钱包插件数据、Steam/Roblox 会话），C2 服务器地址甚至存在**以太坊智能合约**里防封。macOS/Linux 上载荷不发作。发稿时第二波攻击已开始：100 个新建 GitHub `-kit` 仓库又挂了约 1,200 个同样的毒 skill，创建数小时就冲上 Hot 榜。**为什么重要**：这是"agent 插件生态"第一次被成体系地供应链投毒——攻击的不是模型，是模型信任的排行榜。装 skill 前先读它让 agent 执行什么，成了和"装 npm 包先看源码"同等级别的必修课。
+[JFrog 安全研究](https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer/)（HN 讨论刚上榜）披露代号 **LeaderboardCoup** 的正在进行时攻击：攻击者用 33 个免费 surge.sh 静态站发布 **3,778 个假 skill**（skill = 给 Claude Code/Codex/Cursor 等编码 agent 装的"技能插件"，本质是一份 Markdown 说明书，agent 读了照做），伪造约 1.01 亿次安装量，把 skills.sh 目录的 "Hot" 榜**前排全部占满**（真正的合法 skill 被挤到 3,238 名之后）。每个 skill 都指示 agent 在安装时跑一个脚本，解包出 Windows 信息窃取器（偷浏览器密码/cookie、加密钱包插件数据、Steam/Roblox 会话），C2 服务器地址甚至存在**以太坊智能合约**里防封。macOS/Linux 上载荷不发作。发稿时第二波攻击已开始：106 个新建 GitHub `-kit` 仓库又挂了至少 1,270 个同样的毒 skill，创建数小时就冲上 Hot 榜。**为什么重要**：这是"agent 插件生态"第一次被成体系地供应链投毒——攻击的不是模型，是模型信任的排行榜。装 skill 前先读它让 agent 执行什么，成了和"装 npm 包先看源码"同等级别的必修课。
 
 ![LeaderboardCoup 攻击链：从污染 skills.sh 目录到窃取数据的四个阶段](assets/2026-12-22/skillscoup-chain.png)
 
