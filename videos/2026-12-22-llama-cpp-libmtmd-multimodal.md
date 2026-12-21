@@ -25,6 +25,7 @@ llama.cpp（最流行的本地跑大模型的 C/C++ 项目）曾经支持过多�
 
 ![libmtmd 历史时间轴](assets/2026-12-22/mtmd-history-timeline.jpg)
 ![老架构 vs 新架构](assets/2026-12-22/mtmd-architecture.jpg)
+![mtmd_tokenize API](assets/2026-12-22/mtmd-tokenizer-api.jpg)
 ![视频输入流式 API](assets/2026-12-22/mtmd-video-streaming-api.jpg)
 
 ## 🛠 值得学的点（给转 AI Infra 的 Java 工程师）
