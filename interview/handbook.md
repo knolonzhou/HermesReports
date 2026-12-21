@@ -142,6 +142,9 @@
 - [Q106. 生产级 Agent 上下文工程：为什么 KV-cache 命中率是"单一最重要的指标"？prompt caching 定价、append-only 布局、文件系统外置（含成本实测）](#q106)（📅2026-12-15 ⭐5）
 - [Q107. 推理时计算扩展：majority voting、best-of-N、PRM 搜索怎么按题目难度分配才划算？Condorcet 定理实测 + Snell compute-optimal 结论](#q107)（📅2026-12-15 ⭐5）
 - [Q108. 给 LLM 注入领域新知识：微调还是 RAG？2bits/param 容量账 + EMNLP 2024 实证 + 选型决策树](#q108)（📅2026-12-15 ⭐4）
+- [Q124. 为什么 LLM 推理要"PD 分离"？roofline 算力利用率账 + KV 传输账（DistServe 7.4x/12.6x）](#q124)（📅2026-12-22 ⭐5）
+- [Q125. DeepSeek-V3 的"aux-loss-free"负载均衡凭什么成立？256-expert 路由模拟实测 bias 反向补偿](#q125)（📅2026-12-22 ⭐5）
+- [Q126. MLA 凭什么把 KV Cache 压到 MHA 的 1.76%？"up-projection 吸收"恒等式 einsum 对拍实测](#q126)（📅2026-12-22 ⭐5）
 
 
 ---
@@ -7966,3 +7969,129 @@ flowchart TD
 
 1. **"batch 里有两张都是'狗'的图，互为负例被硬推开，怎么办？"**——这是**假负例（false negative）**问题，batch 越大越严重。治理：①监督对比学习（SupCon）把同类样本都算正例；②CLIP 实测对此相对鲁棒——4 亿弱标注对里同图重复率低，且假负例推开的力被海量真负例稀释；③推荐/检索场景常用同 item 去重（batch sampler 保证 batch 内无重复 id）。能主动提到"batch 越大假负例越多，不是无脑加 batch"是加分项。
 2. **"τ=0.07 和可学习 τ，选哪个？双塔推荐模型也这么搞吗？"**——图像检索/CLIP 复现用可学习 τ（初始 0.07）；双塔推荐（DSSM 类）通常固定 τ 在 0.05~0.1 网格搜索。注意推荐场景负例构造本身更重要（in-batch 负例有采样偏差：热门 item 被当负例的概率高，要做 logQ correction——logits 减去 $\log(\text{采样概率})$，YouTube 双塔论文的经典细节）。另外在线服务用的是"检索 top-k"，训练用的 InfoNCE 只优化了"正例排第一"，与 recall@k 指标不完全一致，所以工程上会再混 pairwise loss（BPR/triplet）做微调。
+
+
+<a id="q124"></a>
+### Q124. 为什么 LLM 推理要"PD 分离"？用 roofline 模型算清 prefill/decode 的算力利用率，再算一笔 KV 传输账（含实测）（🏷LLM/Agent 工程 📅2026-12-22 ⭐难度5）
+
+**「考察点」** 能否用 roofline（屋顶线模型：算力上限和带宽上限画在一张图上，看算子落在哪个屋顶下）做推理优化的"算术"，而不是背概念——PD 分离（Prefill-Decode Disaggregation，预填充和解码两阶段放到不同 GPU 池）是 2024 年后推理系统的主线演进，面试必考"为什么"和"代价是什么"。
+
+**「参考答案」**
+
+**基础答案**：LLM 推理分两个阶段。**prefill** 把 prompt 的所有 token 一次并行算完，每个权重要服务成百上千个 token，算术强度（Arithmetic Intensity，AI = FLOPs ÷ 访存字节数）高，是 **compute-bound**（算力受限）；**decode** 每步只生成 1 个 token，却要把全部模型权重从显存读一遍，AI ≈ batch size，是 **memory-bandwidth-bound**（带宽受限）。两阶段混跑（colocation）会互相干扰：一个长 prefill 插进来，同批所有请求的 decode 步全被卡住，TPOT（Time Per Output Token，每输出 token 耗时）毛刺。PD 分离（DistServe，OSDI'24）把两阶段放到不同 GPU 池，各自独立选并行策略、各自对着自己的 SLO（prefill 盯 TTFT 首 token 延迟，decode 盯 TPOT）调 batch——论文实测同等延迟约束下可服务 **7.4 倍请求量**，或承受 **12.6 倍更严的 SLO**。
+
+**深入原理①——roofline 实测算利用率**：脊点（ridge point）= 峰值算力 ÷ 带宽，AI 低于它就是带宽受限。A100-80G（BF16 312 TFLOPS、HBM 2.0 TB/s）脊点 = **156 FLOP/byte**；H800（990 TFLOPS、3.35 TB/s）脊点 = **296**。70B 模型 BF16 decode：每步 FLOPs ≈ 2×参数量×batch，访存 ≈ 参数量×2 字节，AI = batch。实测账（q124_roofline.py）：
+
+| 场景 | AI (FLOP/B) | A100 利用率上限 | H800 利用率上限 |
+|---|---|---|---|
+| decode batch=1 | 1.0 | **0.6%** | 0.3% |
+| decode batch=8 | 8.0 | 5.1% | 2.7% |
+| decode batch=64 | 64.0 | 41.0% | 21.7% |
+| decode batch=256 | 256.0 | 100%（compute-bound） | 86.6% |
+| prefill seq=512~8192 | 512~8192 | compute-bound | compute-bound |
+
+人话解读：**单请求 decode 时 GPU 算力 99% 在空转**——为了算 1 个 token 把 140GB 权重整个搬一遍，像"为了一颗螺丝把整个仓库搬出来"。大 batch 是唯一摊薄权重读取的办法，这就是 continuous batching 的物理动机；也是"decode 池要按带宽选型、prefill 池要按算力选型"的依据——两阶段的最优硬件/并行度根本不同，混在一起只能折中。
+
+**深入原理②——PD 分离的代价：KV 传输账**：分离后 prefill 算完的 KV Cache（推理时把已算过的 K/V 存起来避免重算的缓存）必须搬到 decode 节点。Llama-70B（GQA：80 层、8 个 KV head、head_dim 128、BF16）每 token KV = 2(K+V)×80×8×128×2B = **320 KiB**；一条 4K 上下文的请求 KV = **1.34 GB**，32K 上下文 = **10.7 GB**。实测传输耗时：
+
+| 链路 | 4K 上下文 (1.34GB) | 32K 上下文 (10.7GB) |
+|---|---|---|
+| 25Gbps 以太网 | 429 ms | 3436 ms |
+| 100Gb RDMA | 107 ms | 859 ms |
+| NVLink 900GB/s | 1.5 ms | 11.9 ms |
+
+这解释了工程现实：① PD 分离**必须配高速互联**（RDMA 起步），以太网跨节点传 KV 会把 TTFT 优势全吃掉；② KV 压缩技术（GQA→MLA→KV 量化）直接决定 PD 分离的可行性——DeepSeek-V3 的 MLA 每 token 只要 69 KiB，32K 上下文 2.3 GB，同样链路传输时间缩到 GQA 的 1/5（见 Q126）；③ DistServe 用 placement 算法联合决定 P/D 节点比例和各自并行度，把传输开销算进 goodput。
+
+```mermaid
+flowchart LR
+    A[用户请求] --> P["Prefill 池<br>(compute-bound, 盯 TTFT)"]
+    P -->|"KV Cache 传输<br>RDMA/NVLink (代价!)"| D["Decode 池<br>(memory-bound, 盯 TPOT)"]
+    D --> T[逐 token 流式输出]
+    P -.独立并行策略/batch.-> P
+    D -.独立并行策略/batch.-> D
+```
+
+怎么读这张图：两池各自按自己的瓶颈选型和调度，中间的 KV 传输是分离方案唯一新增的硬成本——所有工程讨论都围绕"怎么把这条边做便宜"。
+
+**「追问陷阱」**
+
+1. **"PD 分离是不是永远更好？"**——不是。短 prompt 请求 prefill 本身很小，分离反而多付一次 KV 传输和调度开销；小集群/低 QPS 下 colocation + continuous batching 更划算。DistServe 的评估也是在特定 SLO 和负载画像下得出 7.4x/12.6x，答题时要点出"收益依赖请求长度分布和互联带宽"。
+2. **"batch 开多大合适？"**——不是越大越好：decode batch 增大提高利用率，但每步计算量也涨，TPOT 会顶到 SLO 上限；工程上按"TPOT SLO 约束下的最大 batch"反推，配合 PagedAttention 消除显存碎片把 batch 塞满。
+3. **"KV 传输能不能不做？"**——可以近似：cache 复用（前缀相同的请求共享 prefill 结果，如 SGLang RadixAttention）让一部分请求跳过 prefill；或 prefill/decode 同机不同流（chunked prefill 把长 prefill 切片和 decode 混批）——这是与 PD 分离并行的另一条技术路线，各自适用场景不同。
+
+
+<a id="q125"></a>
+### Q125. DeepSeek-V3 的"aux-loss-free"负载均衡凭什么成立？手写 256-expert 路由模拟，看 bias 如何精确对抗偏心（含实测）（🏷LLM/Agent 工程 📅2026-12-22 ⭐难度5）
+
+**「考察点」** MoE（Mixture of Experts，混合专家：每个 token 只激活少数几个专家网络）训练稳定性的核心机制。传统均衡靠辅助损失（auxiliary loss，在总 loss 里加一项"惩罚负载不均"），DeepSeek-V3 却宣称 **aux-loss-free**——用一个每步更新的 bias 直接改路由打分。能讲清"为什么加 bias 就能均衡、它和 aux loss 的本质区别"是区分背论文和真懂的人的分水岭。
+
+**「参考答案」**
+
+**基础答案**：MoE 有个天生的病——router（路由器，决定每个 token 送给哪 top-k 个专家的小网络）会**马太效应**：早期被多选的专家训练更充分、打分更高，于是被选更多，冷门专家逐渐"饿死"（load 趋 0，参数不再更新，等于白占显存）。传统解法是在 loss 里加一项辅助均衡损失，但它和主任务抢梯度，调权重很难，调不好要么均衡失效、要么伤模型质量。DeepSeek-V3 的做法：**给每个专家一个可更新的偏置 $b_i$，路由打分时直接加到 logits 上**（$s_i = \text{logit}_i + b_i$ 再取 top-k），并按规则 $b_i \mathrel{+}= \gamma \cdot \text{sign}(\bar{load} - load_i)$ 更新——负载低于平均的专家 bias 上升（更容易被选中），高于平均的下降。这套机制**完全不进 loss、不产生梯度**，所以叫 aux-loss-free。
+
+**深入原理①——手写路由模拟对拍（实测）**：我用 torch 搭了个 256 专家、top-8 的玩具路由（q125_moe_balance.py）：给每个专家一个固定的"天生 popularity 偏移"（标准差 0.15 的随机偏心，模拟训练后 router 打分不均），对照"无均衡" vs "bias 均衡（γ=0.001，600 步，每步 4096 token）"。公平份额 = 4096×8/256 = **128 token/专家**，用 MaxVio（最大偏离公平份额的相对比例）衡量不均程度。实测：
+
+| | 末态 MaxVio | 最忙专家 | 最闲专家 | 饿死专家数 |
+|---|---|---|---|---|
+| 无均衡 | 2.59 | 459 | **5** | 0（但有近乎饿死） |
+| bias 均衡 | **0.26** | 161 | 98 | 0 |
+
+关键数字解读：① bias 把 MaxVio 压到无均衡的 **1/10**（断言阈值设的 1/4，远超）；② 最闲专家的负载从公平份额的 4%（5/128，近乎饿死）拉回 77%（98/128）；③ bias 终值与 popularity 的相关系数 = **-0.986**——机制学到的几乎是"对每个专家的偏心做精确的反向补偿"，这正是 sign 更新规则的必然结果：偏心恒正则 bias 恒降直到打分被拉平。
+
+**深入原理②——为什么 sign 更新能收敛而 aux loss 难调**：aux loss 是"软"的——它给 router 权重一个梯度方向，但梯度和主任务梯度叠加，强度由 loss 权重系数控制，是个超参。bias 更新是"硬"的——它**绕过梯度直接改路由的有效打分**，sign 函数保证每步只走固定小步长 γ，方向永远指向"削峰填谷"。这本质是一个**积分控制器**（控制论里消除稳态误差的经典手段）：只要负载偏离均值，bias 就持续朝纠正方向累积，理论上稳态偏差为 0。代价是 γ 要调：γ 太大 bias 震荡、均衡抖动；γ 太小收敛慢（我第一版 popularity 偏移给到 0.5、γ=0.001 跑 400 步没收敛完，MaxVio 还 >1——把偏心调回 0.15、步数加到 600 才干净收敛，这个"调不出来"本身就是 γ 与偏心幅度耦合的证据）。DeepSeek-V3 论文里对 bias 还做了 clamp（限制在 ±τ，实测玩具里终值落在 [-0.318, 0.422]，防止 bias 无限累积反过来压死某专家）。
+
+```mermaid
+flowchart TD
+    A["router 打分 logit_i"] --> B{"加 bias: s_i = logit_i + b_i"}
+    B --> C["取 top-8 → 决定本步负载 load_i"]
+    C --> D{"load_i vs 平均负载"}
+    D -->|"低于平均"| E["b_i += γ (更易被选)"]
+    D -->|"高于平均"| F["b_i -= γ (更易被跳过)"]
+    E & F -.下一步生效.-> B
+    C --> G["主任务 loss (不含任何均衡项)"]
+```
+
+怎么读这张图：均衡控制回路（下半）和模型训练回路（G）**完全解耦**——bias 更新不产生梯度、不影响主 loss，这就是"free"的含义。
+
+**「追问陷阱」**
+
+1. **"bias 均衡会不会伤模型质量？强行把 token 塞给'不擅长'的专家？"**——会有这个张力，但实测相关性 -0.99 说明 bias 补偿的是**系统性偏心**而非语义匹配：它只把"因训练早期偶然性被冷落但其实能力不差"的专家拉回来。论文用 MMLU/GSM8K 等验证 aux-loss-free 版精度不降反升，因为均衡让更多专家得到充分训练。答题时点出"均衡和专精度是权衡，bias 用 clamp 限制补偿幅度"是加分项。
+2. **"这和 Switch Transformer 的 aux loss 具体差在哪？"**——Switch/GShard 系是 $\alpha \cdot N \cdot \sum_i f_i P_i$（f 是实际分配比例、P 是平均路由概率）加进 loss，靠反向传播调 router 权重；DeepSeek 系直接改前向打分、用符号规则更新独立参数，不进计算图。前者是"训练时学均衡"，后者是"运行时控均衡"。
+3. **"专家并行（EP）下 bias 怎么同步？"**——bias 是每专家一个标量，全局状态；EP 把专家分到不同卡，每步的 load 统计要跨卡 all-reduce 后再更新 bias，通信量极小（256 个 float）但必须同步，否则各卡 bias 漂移不一致。这是工程实现里容易漏的点。
+
+
+<a id="q126"></a>
+### Q126. MLA 凭什么把 KV Cache 压到 MHA 的 1.76%？手推"up-projection 吸收"恒等式并用 einsum 对拍验证（含实测）（🏷LLM/Agent 工程 📅2026-12-22 ⭐难度5）
+
+**「考察点」** DeepSeek-V2/V3 的招牌架构 MLA（Multi-head Latent Attention，多头潜在注意力）。多数人只会背"KV cache 降 93.3%"，能讲清**推理时为什么可以不重建 K/V 直接在低秩 latent 上算注意力**（up-projection 吸收）才是真懂——这是 MLA 省显存又不省速度的关键。
+
+**「参考答案」**
+
+**基础答案**：MHA（多头注意力）推理要为每个 token、每一层缓存全部 K 和 V：$2 \times n_h \times d_h$ 个元素。MLA 改成**低秩联合压缩**：K/V 不由各自的投影矩阵直接生成，而是先把 hidden 压成一个低维 latent $c^{KV}$（维度 $d_c \ll n_h d_h$），**缓存里只存 $c^{KV}$ 加一个共享 RoPE key $k^R$**，共 $d_c + d_{hR}$ 个元素；每头自己的 K/V 在需要时再用 up-projection 矩阵 $W^{UK}_h, W^{UV}_h$ 从 $c^{KV}$ 现算。DeepSeek-V2 真实配置（$n_h$=128, $d_h$=128, $d_c$=512, $d_{hR}$=64）：MHA 每 token 每层 32768 元素 vs MLA 576 元素 = **1.76%**（论文口径"KV cache 降 93.3%"是对它自己的 MQA 基线，两个数字不矛盾，面试能分清是加分项）。实测 32K 上下文单请求：Llama-70B GQA 要 2.30 GB（320 KiB/token，见 Q124）而 V3 MLA 只要 69 KiB/token。
+
+**深入原理①——"吸收"恒等式（训练写法 vs 推理写法，实测对拍）**：训练时显式重建每头 $k^C_{s,h} = W^{UK}_h c^{KV}_s$、$v_{s,h} = W^{UV}_h c^{KV}_s$ 再算注意力。推理时的分数项可以改写：
+
+$$q^C_{t,h} \cdot k^C_{s,h} = c^Q_t{}^\top W^{UQ}_h{}^\top W^{UK}_h\, c^{KV}_s$$
+
+中间的 $M_h = W^{UQ}_h{}^\top W^{UK}_h$ 是 $d_c \times d_c$ 的**离线常量**——服务启动时预合并一次，之后直接在 latent 上做双线性型，**K 根本不用重建**。输出侧同理：$\sum_h \text{attn}_h (c^{KV} W^{UV}_h{}^\top) W^{O}_h{}^\top = \sum_h (\text{attn}_h\, c^{KV}) \underbrace{W^{UV}_h{}^\top W^{O\top}_h}_{AV_h\ (d_c \times d_{model})}$，先对 latent 做注意力加权再乘预合并矩阵。我用玩具配置（$n_h$=16, $d_h$=128, $d_c$=64, $d_{hR}$=8, T=12）手写两条路径对拍（q126_mla.py，einsum 实现）：**注意力分数最大误差 2.38e-07、层输出最大误差 5.36e-07**（float32 精度内恒等）。工程含义：显存省 98%+ 的同时，注意力计算量反而**降低**（$d_c$ 维双线性型 < $n_h d_h$ 维点积和），这是 MLA 与"量化 KV cache"路线的本质区别——量化是有损压缩，MLA 是**结构性无损重构**（低秩是训练时就学到的先验，不是事后压缩）。
+
+**深入原理②——两个容易讲错的细节**：① **RoPE 与压缩的矛盾**：位置编码若加在 $c^{KV}$ 上，解压缩后位置信息会被低秩投影搅浑，所以 MLA 把 RoPE 单独拎出来——每头只配一个**全头共享**的 $k^R$（维度 $d_{hR}$=64），分数 = 压缩部分（无位置）+ 共享 RoPE 部分（有位置），两路相加后 softmax。这也解释了缓存账里为什么要 +$d_{hR}$。② **代价在 prefill/训练侧**：up-projection 矩阵（每头 $d_h \times d_c$ 的 $W^{UK}, W^{UV}$ 加 $W^{UQ}$）参数量和计算量比 MHA 的 K/V 投影大，训练 FLOPs 上升；MLA 是"训练多花一点、推理省一个量级"的交易，对服务成本占大头的模型（V2/V3 的定位）划算。
+
+```mermaid
+flowchart TD
+    H[hidden state] -->|"下投影 W^D"| C["latent c^KV (d_c=512)<br>【缓存这个】"]
+    H -->|"共享 RoPE 投影"| KR["k^R (d_hR=64)<br>【也缓存】"]
+    C -->|"训练: W^UK/W^UV 重建每头 K/V"| KV["显式 K_h, V_h"]
+    C -.->|"推理: 吸收 M_h=W^UQᵀW^UK<br>AV_h=W^UVᵀW_Oᵀ (离线预合并)"| ABS["直接在 latent 上算分数/输出<br>K/V 从不物化"]
+    KR --> S["score = c^QᵀM_h c^KV + q_R·k_R"]
+    ABS --> S
+    S --> O[softmax → 加权 → 层输出]
+```
+
+怎么读这张图：实线是训练路径（重建 K/V），虚线是推理路径（吸收后跳过重建）——两条路径数值恒等（实测误差 <1e-6），但推理路径的缓存和计算都落在 512 维 latent 上而不是 16384 维 K/V 上。
+
+**「追问陷阱」**
+
+1. **"MLA 和 MQA/GQA 什么关系？"**——MQA/GQA 是"多个 query 头共享少数 K/V 头"（无损共享，cache 除以共享比）；MLA 是"所有头的 K/V 共享一个低秩 latent"（有损压缩+训练补偿）。GQA 的极限（1 个 KV 头）就是 MQA，再往下压精度掉；MLA 用可学习的压缩矩阵突破了这个极限——V2 论文实测 MLA 精度还**高于**同规模 MHA（低秩起到了正则化作用）。
+2. **"为什么 vLLM 早期不支持 MLA？"**——吸收写法 $M_h$ 是每头一个 $d_c \times d_c$ 矩阵，注意力 kernel 从标准的 QK^T 变成双线性型，FlashAttention 的 tiling 假设不直接成立，需要专用 kernel（DeepSeek 自己开源了 FlashMLA，vLLM/SGLang 后来跟进）。这解释了"架构先进但生态适配慢"的时间差，答出这层说明真跟进过工程落地。
+3. **"MLA 对 PD 分离有什么影响？"**——KV 传输账直接受益：同样 32K 上下文，GQA 传 10.7 GB 而 MLA 传 2.3 GB（Q124 实测表），100Gb RDMA 下传输时间从 859ms 降到 ~180ms——MLA 让 PD 分离在长上下文场景真正可行，两个架构决策是互相成就的。
