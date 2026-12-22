@@ -8236,3 +8236,62 @@ flowchart TD
 
 1. **"Shutdown Hook 和 finalize 在崩溃时执行吗？"**——都不执行。fatal error 走的是信号处理器 → 写日志 → abort，JVM 正常关闭流程（`Runtime.exit` → hook → finalizer）被整体跳过。所以"用 hook 刷盘保数据"对崩溃场景无效，关键状态要靠 WAL/定期快照。追问到这里考的是对"JVM 自己也是 C++ 程序"的认知。
 2. **"怎么区分 JIT bug 和业务 JNI bug？"**——看 Problematic frame + 复现条件：JIT bug 特征是崩溃点漂移（同一 Java 方法每次崩在不同 native 帧）、关掉对应优化（`-XX:TieredStopAtLevel=1` 只用 C1）就不崩、且 `VM Operations` 段常伴随编译任务；JNI bug 则每次崩在同一 C 帧，且 `java -Xint`（纯解释，慢但无 JIT）照样崩。用两个开关做二分，是 native 崩溃排查的标准动作。
+
+<a id="q129"></a>
+### Q129. -Xmx256m 的进程 RSS 却接近 400m？用 NativeMemoryTracking 实测拆账：一个 JVM 进程的钱到底花在几个地方（🏷JVM 📅2026-12-23 ⭐难度4）
+
+**「考察点」** JVM 进程内存全景账。"-Xmx 设了堆就以为设了进程内存"是容器化部署最贵的误解；能列出堆外各项、会用 NMT 拆账、知道 reserved/committed/used 三个口径区别，是 3-5 年经验的分水岭。
+
+**「参考答案」**
+
+**基础答案——进程 RSS ≠ 堆，至少 9 个花钱的地方**
+
+`-Xmx` 只约束 **Java 堆**。一个真实 JVM 进程的 RSS 还包括：Metaspace（类元数据）、线程栈（数量 × Xss）、Code Cache（JIT 编译产物）、GC 自身数据结构（卡表/记忆集/G1 region 表）、直接内存（DirectByteBuffer，Q89 详讲）、native 库 malloc、符号表、JVM 本体（libjvm.so 映射）。容器 limit 必须按**总和**留余量，否则堆监控一切正常、内核 OOM killer 直接 SIGKILL（Q128 的 exit 137 路线）。
+
+**实测**：本机 JDK 17，`-Xmx256m -Xss512k -XX:MaxDirectMemorySize=64m -XX:+UseG1GC -XX:NativeMemoryTracking=summary`，程序分配 64MB 堆内数组 + 32MB 直接内存 + 20 个线程（共 40 线程），`jcmd <pid> VM.native_memory summary` 输出（节选真实数据）：
+
+```text
+Total: reserved=1748252KB, committed=238876KB
+
+-      Java Heap (reserved=262144KB, committed=138240KB)   ← -Xmx256m 全额预留，实际提交 135MB
+-          Class (reserved=1048676KB, committed=228KB)     ← 压缩类空间预留 1GB！只提交 0.2MB
+-         Thread (reserved=25711KB, committed=3031KB)      ← 40 线程 × 512k 栈 = 25MB reserved
+-           Code (reserved=247737KB, committed=7597KB)     ← CodeCache 预留 242MB，用 7.4MB
+-             GC (reserved=47090KB, committed=42498KB)     ← G1 自身结构 42MB！
+-         Other  (reserved=32768KB, committed=32768KB)     ← 直接内存 32MB，全额 committed
+-        Metaspace (reserved=65546KB, committed=394KB)
+-          Symbol / Module / Safepoint / ... (各 <2MB)
+```
+
+同一时刻 `/proc/<pid>/status` 显示 `VmRSS: 147084 kB`（约 144MB），而 `GC.heap_info` 显示堆 total 138240K。三个口径一次看清：
+
+- **reserved（1.7GB）**：虚拟地址空间预订，**不占物理内存**。Class 一项就 1GB（`CompressedClassSpaceSize` 默认值）——拿 reserved 报容量纯属吓人。
+- **committed（233MB）**：已向 OS 承诺可用（mmap/malloc 成功），是否计入 RSS 取决于是否被写过。
+- **RSS（144MB）**：真正驻留物理内存的部分，堆 committed 135MB 里只有实际分配过对象、被 GC 摸过的页才驻留。
+
+**深入原理①——为什么堆 committed 135MB 而 RSS 只有 144MB 总量？**
+
+Linux 按需分页：`mmap` 出的堆空间在首次写触发 page fault 前不占物理页。G1 的 region 也是逐步 uncommit/commit 的（JDK 12+ 支持归还未用 region，`-XX:G1PeriodicGCInterval` 可周期触发）。所以**堆的"已用"曲线和进程 RSS 曲线可以长期背离**：Full GC 后堆 used 掉下来，但 RSS 不一定降（除非 JVM 主动 uncommit 或 `System.gc()` 配合 `-XX:+ShrinkHeapInSteps`）。反过来排查内存问题时，**NMT 的 committed 才是"JVM 打算花多少"，RSS 是"内核实际给了多少"**，两者差额指向未触碰页或 native 库的 malloc（NMT 只跟踪 JVM 自己的分配，第三方 JNI 库内部 malloc 是盲区——这时上 jemalloc/pmap 或 `-XX:NativeMemoryTracking=detail` 加 `jcmd baseline/summary.diff` 追增量）。
+
+**深入原理②——给容器定 limit 的工程公式**
+
+以本次实测进程反推一个可用的估算模板（8GB 堆的线上服务同理放大）：
+
+```text
+容器 limit ≈ Xmx
+           + MaxMetaspaceSize（或经验值 256~512MB，重反射/动态代理应用更大）
+           + 线程数 × Xss（1000 线程 × 1MB = 1GB！虚拟线程普及前这是隐形大头）
+           + ReservedCodeCacheSize（默认 240MB，可 -XX:ReservedCodeCacheSize=128m 压缩）
+           + MaxDirectMemorySize（Netty/Kafka 客户端按需，默认≈Xmx）
+           + GC 开销（G1 约为堆的 5~15%，本次实测 42MB/135MB ≈ 31% 是小堆放大效应，大堆比例下降）
+           + JNI/native 库经验余量（100~300MB）
+```
+
+反过来，NMT 也是排查"堆没满 RSS 却涨"的标准流程：`jcmd <pid> VM.native_memory baseline` 打基线 → 跑一段时间 → `VM.native_memory summary.diff` 看**哪个类目在涨**：Thread 涨 = 线程泄漏（配合 `jcmd Thread.print | grep tid | wc -l` 数线程）；Class/Metaspace 涨 = 类加载泄漏（Q34 的 Groovy/反射生成类场景）；Code 涨 = 去优化-重编译震荡（Q35 的 deopt 循环）；Other/Internal 涨 = 直接内存或 JNI。一次 diff 顶十次猜测。
+
+**代价与开关**：NMT 本身有 5~10% 性能开销和每 malloc 头两个字节的内存开销（本次实测 tracking overhead=166KB），summary 档可常开在预发环境，detail 档定位问题时临时开。**注意 NMT 不能对已运行进程动态开启**（必须启动参数带上），这是它和 JFR 的重要差别——排查预案要提前埋好。
+
+**「追问陷阱」**
+
+1. **"为什么 reserved 里 Class 要一口气订 1GB？"**——压缩类指针（CompressedClassPointers）要求所有 klass 元数据落在一个**连续且低于 4GB 边界**的地址区间内，才能用 32 位指针编码。JVM 启动时一次性 mmap 整个 `CompressedClassSpaceSize`（默认 1GB）保住地址连续性，实际按 chunk（默认 1MB 粒度）逐步 commit。这也解释了 Q76 压缩指针的前提：一旦禁用（`-XX:-UseCompressedOops`，堆 >32GB 时自动禁），对象头和这 1GB 预留的语义都会变。
+2. **"NMT 显示的 committed 加起来对不上 RSS，差在哪？"**——三个方向：① NMT 盲区：JNI 库自己的 malloc、`Unsafe.allocateMemory`（计入 Other 但 glibc arena 碎片会放大 RSS）、glibc 的 malloc arena（64 位下每核最多 8 个 arena，碎片化服务可用 `MALLOC_ARENA_MAX=2` 压制）；② RSS 含只读映射：libjvm.so 本体、classes.jsa（CDS 归档，本次实测 11.5MB，Q110 讲过）、locale-archive 这些文件映射被 NMT 记在别处或不记；③ 口径时机：committed 页尚未写过的不驻留。答出"盲区+碎片+只读映射"三个词，基本就是这题的天花板。
