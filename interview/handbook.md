@@ -8173,3 +8173,66 @@ flowchart LR
 
 1. **"那 JDK 怎么补救 megamorphic？"**——两个机制：① **CHA（Class Hierarchy Analysis）**：全类层次分析发现接口其实只有一个实现时（大量框架回调如此），直接按单态内联，但这是"激进假设"，一旦后来加载了新实现类就**去优化（deoptimize）**回解释执行——这正呼应 Q35 讲的 made not entrant；② C2 对 megamorphic 点做 **type profile 引导的 speculative 内联**失败后，会退回 vtable stub。答出"去优化闭环"才是完整答案。
 2. **"invokedynamic 调用（Lambda）走不走 IC？"**——走。indifiedy 生成的 Lambda 类实现同一函数式接口，调用点仍是 invokeinterface，IC 机制完全相同；但 Lambda 的 call site 引导（LambdaMetafactory）只发生一次，之后与匿名类无异。能把"Lambda 慢"的传言纠正到 IC 层面，说明真读过字节码。
+
+<a id="q128"></a>
+### Q128. 进程直接消失、日志里只有一句 SIGSEGV：hs_err_pid.log 怎么读？为什么说"Java 也会段错误"，而 OutOfMemoryError 反而不是崩溃？（🏷JVM 📅2026-12-23 ⭐难度4）
+
+**「考察点」** JVM 崩溃（fatal error）与 Java 异常的本质区别、hs_err 日志的解剖能力。线上"进程无声消失"是 K8s 环境高频事故（常被误判为 OOMKilled），能分清 fatal error / OOM / 被杀三条路的人才是真做过线上排查。
+
+**「参考答案」**
+
+**基础答案——两条完全不同的死亡通道**
+
+- **Java 层异常**（含 `OutOfMemoryError`）：走 Throwable 机制，JVM 还活着，可以 catch、可以打日志、可以 dump 堆。OOM 只是"分配请求失败抛 Error"，进程未必退出（很多线程池吃掉异常继续半死不活地跑，反而更糟）。
+- **Fatal error（崩溃）**：JVM 自身的 C++ 代码（或它加载的 JNI/native 库）触发了操作系统的致命信号——SIGSEGV（非法地址访问）、SIGBUS、SIGILL 等。JVM 注册了信号处理器，捕获后**写 hs_err_pid<pid>.log 然后自杀**（通常还会触发 core dump）。此时任何 Java 层的 try/catch、Shutdown Hook 都救不了。
+
+常见肇事者排序：① JNI/native 库 bug（压缩、加密、数据库驱动、Netty 的 native transport）；② JIT 编译器自身 bug（C2 优化错）；③ 堆外内存被写坏（`sun.misc.Unsafe` / VarHandle 越界）；④ 硬件/内存条故障；⑤ 人为 `kill -11`。
+
+**实测复现**：本机用 Unsafe 往地址 0x1 写一个 int，人为制造 SIGSEGV：
+
+```java
+Class<?> uc = Class.forName("sun.misc.Unsafe");
+Field f = uc.getDeclaredField("theUnsafe"); f.setAccessible(true);
+Object unsafe = f.get(null);
+uc.getMethod("putInt", long.class, int.class).invoke(unsafe, 1L, 42);  // SIGSEGV
+```
+
+进程当场死亡（shell 报 `Aborted (core dumped)`，exit=134），当前目录生成 46KB 的 hs_err 文件，stderr 头部：
+
+```text
+# A fatal error has been detected by the Java Runtime Environment:
+#  SIGSEGV (0xb) at pc=0x00007f29cbaf8f6c, pid=1510743, tid=1510744
+# Problematic frame:
+# V  [libjvm.so+0xef8f6c]  Unsafe_PutInt+0x12c
+siginfo: si_signo: 11 (SIGSEGV), si_code: 1 (SEGV_MAPERR), si_addr: 0x0000000000000001
+```
+
+**深入原理——hs_err 的六段解剖法（按排查顺序读）**
+
+1. **头部三行定性质**：信号类型 + Problematic frame。帧前缀是关键：`V`=libjvm.so（JVM 自身），`C`=其他 native 库（**看到 C [libxxx.so] 基本可以定责给那个库**），`J`/`j`=已编译/解释的 Java 帧，`v`=VM stub。本例 `V [libjvm.so] Unsafe_PutInt` 直指 Unsafe 写入。`si_code: SEGV_MAPERR` 表示访问的地址根本没映射（0x1），若是 `SEGV_ACCERR` 则是权限不符（往只读页写）。
+2. **Thread 段**：崩溃线程的完整栈（native 帧 + Java 帧混排），`current thread` 标注线程类型（JavaThread / VMThread / CompilerThread——**CompilerThread 崩溃≈JIT bug，可试 `-XX:-TieredCompilation` 或升级 JDK 规避**）。
+3. **堆与内存段**：Heap 各区用量 + `Memory: 4k page, physical 1651676k(96672k free), swap ...`——本机实测物理内存只剩 96MB free，如果崩溃发生在 native 分配失败附近，就要怀疑容器内存顶到上限。
+4. **进程段**：`VM state`（not at safepoint / in GC）、JVM 参数全量（比任何运维文档都可信）、`elapsed time`（启动即崩 vs 跑了三天崩，方向完全不同）。
+5. **动态库段**：加载的所有 .so 及版本——排查 JNI 库冲突（同名库多版本）在这里对。
+6. **环境段**：OS 版本、CPU（`total 2, avx, avx2, aes`——JIT 生成的指令依赖 CPU 特性，虚拟机热迁移到不支持 AVX 的宿主机也能崩）。
+
+**深入原理②——容器里的"无声消失"三分法**
+
+K8s 环境进程消失，先分流三条路（对应 Q89 讲过的容器 OOM 账）：
+
+```mermaid
+flowchart TD
+    A[Pod 重启 / 进程消失] --> B{"kubectl describe pod<br/>Last State 的 Reason?"}
+    B -- "OOMKilled (exit 137)" --> C["内核 cgroup OOM killer 直接 SIGKILL<br/>❌ 没有 hs_err、没有任何日志<br/>→ 查 RSS 超 limit：堆外内存/线程栈/Metaspace"]
+    B -- "Error (exit 134)" --> D{"有 hs_err_pid*.log?"}
+    D -- 有 --> E["JVM fatal error<br/>→ 按六段解剖法定位<br/>记得配 -XX:ErrorFile=/持久路径/hs_err_%p.log"]
+    D -- 没有 --> F["JVM 来不及写（SIGKILL/磁盘满/ErrorFile 路径不可写）<br/>→ ulimit -c 开 core dump + gdb 分析"]
+    B -- "Completed (exit 0/1)" --> G["正常退出或 Java 层未捕获异常<br/>→ 应用日志里找 Throwable"]
+```
+
+三个工程要点：① hs_err 默认写在**进程工作目录**，容器里可能是只读层——生产必配 `-XX:ErrorFile` 指到挂载卷，否则崩了也拿不到现场；② exit code 是分流依据：137=128+9（SIGKILL，多半 cgroup OOM），134=128+6（SIGABRT，JVM 写完 hs_err 后 abort），139=128+11（裸 SIGSEGV，连处理器都没走完）；③ 频繁同一位置崩溃且帧是 `C [某第三方.so]` → 升级/替换该库；帧是 `V [libjvm.so]` 且在 CompilerThread → 收集 hs_err 提 JDK bug，临时用 `-XX:CompileCommand=exclude,类,方法` 绕过。
+
+**「追问陷阱」**
+
+1. **"Shutdown Hook 和 finalize 在崩溃时执行吗？"**——都不执行。fatal error 走的是信号处理器 → 写日志 → abort，JVM 正常关闭流程（`Runtime.exit` → hook → finalizer）被整体跳过。所以"用 hook 刷盘保数据"对崩溃场景无效，关键状态要靠 WAL/定期快照。追问到这里考的是对"JVM 自己也是 C++ 程序"的认知。
+2. **"怎么区分 JIT bug 和业务 JNI bug？"**——看 Problematic frame + 复现条件：JIT bug 特征是崩溃点漂移（同一 Java 方法每次崩在不同 native 帧）、关掉对应优化（`-XX:TieredStopAtLevel=1` 只用 C1）就不崩、且 `VM Operations` 段常伴随编译任务；JNI bug 则每次崩在同一 C 帧，且 `java -Xint`（纯解释，慢但无 JIT）照样崩。用两个开关做二分，是 native 崩溃排查的标准动作。
