@@ -44,6 +44,9 @@
 - [Q112. ThreadPoolExecutor 用一个 int 同时管"状态+线程数"？ctl 位打包、execute 与 submit 异常处理差异、shutdown 与 shutdownNow 本质区别（实测）](#q112)（📅2026-12-17 ⭐5）
 - [Q113. StampedLock 的乐观读凭什么比 ReadWriteLock 快一个数量级？实测 RRWL 229ms vs 乐观读 26ms + 三个生产大坑](#q113)（📅2026-12-17 ⭐4）
 - [Q114. ForkJoinPool 的工作窃取到底怎么"偷"？parallelStream 阻塞 IO 拖垮公共池——ManagedBlocker 与虚拟线程的解法（实测）](#q114)（📅2026-12-17 ⭐4）
+- [Q127. invokevirtual 凭什么"快得像直接调用"？内联缓存单态/双态/多态：实测 25ms vs 266ms 差 10 倍](#q127)（📅2026-12-23 ⭐5）
+- [Q128. 进程无声消失只剩 SIGSEGV：hs_err_pid.log 六段解剖法；OOM 为什么反而不是崩溃（实测）](#q128)（📅2026-12-23 ⭐4）
+- [Q129. -Xmx256m 的进程 RSS 却更大？NMT 实测拆账：reserved/committed/RSS 三口径与容器 limit 公式](#q129)（📅2026-12-23 ⭐4）
 
 
 ### 并发（JMM/锁/AQS/虚拟线程/线程池）
