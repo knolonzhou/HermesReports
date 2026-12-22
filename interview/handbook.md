@@ -8095,3 +8095,81 @@ flowchart TD
 1. **"MLA 和 MQA/GQA 什么关系？"**——MQA/GQA 是"多个 query 头共享少数 K/V 头"（无损共享，cache 除以共享比）；MLA 是"所有头的 K/V 共享一个低秩 latent"（有损压缩+训练补偿）。GQA 的极限（1 个 KV 头）就是 MQA，再往下压精度掉；MLA 用可学习的压缩矩阵突破了这个极限——V2 论文实测 MLA 精度还**高于**同规模 MHA（低秩起到了正则化作用）。
 2. **"为什么 vLLM 早期不支持 MLA？"**——吸收写法 $M_h$ 是每头一个 $d_c \times d_c$ 矩阵，注意力 kernel 从标准的 QK^T 变成双线性型，FlashAttention 的 tiling 假设不直接成立，需要专用 kernel（DeepSeek 自己开源了 FlashMLA，vLLM/SGLang 后来跟进）。这解释了"架构先进但生态适配慢"的时间差，答出这层说明真跟进过工程落地。
 3. **"MLA 对 PD 分离有什么影响？"**——KV 传输账直接受益：同样 32K 上下文，GQA 传 10.7 GB 而 MLA 传 2.3 GB（Q124 实测表），100Gb RDMA 下传输时间从 859ms 降到 ~180ms——MLA 让 PD 分离在长上下文场景真正可行，两个架构决策是互相成就的。
+
+<a id="q127"></a>
+### Q127. invokevirtual 凭什么"快得像直接调用"？内联缓存的单态/双态/多态：实测同一段循环 25ms vs 266ms 差 10 倍（🏷JVM 📅2026-12-23 ⭐难度5）
+
+**「考察点」** 方法调用与 JIT 内联缓存（Inline Cache）——这是"为什么面向接口编程会慢""为什么 Lambda 有时比匿名类快""为什么热点代码要保持调用点类型稳定"所有工程经验的总根源。能把 invoke 指令族 → vtable/itable → IC 三态 → PrintInlining 证据链讲通的候选人极少。
+
+**「参考答案」**
+
+**基础答案——五种 invoke 指令，两种绑定方式**
+
+Java 字节码里有五种方法调用指令，编译期（javac）就决定用哪种。本机 JDK 17 实测一个包含各种调用的类，`javap -c` 输出：
+
+```text
+invokespecial   Dispatch$Circle."<init>":(D)V      ← 构造器：静态绑定
+invokevirtual   Dispatch$Shape.area:()D             ← 父类引用调重写方法：动态绑定
+invokevirtual   Dispatch$Shape.area:()D             ← 同上，另一个子类对象
+invokeinterface Dispatch$Meter.measure:()D          ← 接口调用：动态绑定（更贵）
+invokevirtual   Dispatch.priv:()D                   ← private 方法（JDK11+ 也用 virtual 发射）
+invokevirtual   Dispatch.fin:()D                    ← final 方法（发射同 virtual，JIT 可直接绑定）
+invokestatic    Dispatch.stat:()D                   ← 静态方法：静态绑定
+```
+
+- **静态绑定**（invokespecial/invokestatic）：目标在类文件常量池里写死，运行时解析一次即可直接 call。
+- **动态绑定**（invokevirtual/invokeinterface）：目标取决于**对象运行时的实际类型**。invokevirtual 查 **vtable**（虚方法表）：每个类的方法在表里有固定槽位，子类重写只是替换槽位内容，所以调用是"取对象头 klass 指针 → 跳到 vtable 固定偏移 → 间接 call"，两步内存访问。invokeinterface 更麻烦：一个类可以实现任意多个接口，itable 是「接口→实现方法」的列表对，查找要**线性扫描**匹配接口——这就是接口调用天生比虚调用慢一点的原因。
+
+**深入原理①——内联缓存：把动态绑定"作弊"成静态绑定**
+
+间接 call 本身不贵，贵的是它**阻断了内联**：JIT 不敢把目标方法体展开进来，因为编译期不知道跳到哪。HotSpot 的解法是**赌**：给每个动态调用点配一个 **Inline Cache（IC）**，记住"上次调用时接收者的 klass 是谁"。下次调用先比较一次 klass：命中 → 直接跳到已内联好的目标（等价于静态调用）；不命中 → 走慢路径查 vtable 并更新缓存。
+
+按记住的类型个数分三态：
+- **单态（monomorphic）**：只见过一个类型 → 编译成「比较 klass + 直接内联」，最快；
+- **双态（bimorphic）**：见过两个 → 两次比较 + 两个内联分支；
+- **多态（megamorphic，>2 种）**：放弃缓存，退回 vtable/itable 查表，且 **JIT 不再内联**——不仅多一次查表，整个方法体展开、逃逸分析、常量折叠等后续优化全部连锁失效。
+
+**实测**：同一台机器（JDK 17.0.21，2 核），5000 万次 `op.apply(i)` 循环，唯一区别是调用点见过的接口实现个数（Add1..Add4 都是 `return x+n` 的 4 字节小方法）：
+
+```text
+monomorphic :   25.4 ms   ← 调用点只见 Add1
+bimorphic   :   81.4 ms   ← Add1/Add2 交替（3.2x）
+megamorphic :  266.1 ms   ← Add1~Add4 轮转（10.5x）
+（第二轮复跑 28.7 / 93.2 / 308.2，结论稳定）
+```
+
+方法体只差一个常数，慢的 240ms 全是**调用机制本身**：megamorphic 下每次调用 = itable 扫描 + 无法内联导致的循环体开销。
+
+**深入原理②——PrintInlining 直接看 JIT 的决策记录**
+
+用 `-XX:+UnlockDiagnosticVMOptions -XX:+PrintInlining` 跑同一个基准，输出里能看到 IC 三态的现场证据：
+
+```text
+@ 16  CallSite$Add1::apply (4 bytes)   inline (hot)
+      \-> TypeProfile (33792/33792 counts) = CallSite$Add1        ← 单态：33792 次全是 Add1，直接内联
+
+@ 24  CallSite$Add1::apply (4 bytes)   inline (hot)
+      \-> TypeProfile (130108/260215 counts) = CallSite$Add1
+@ 24  CallSite$Add2::apply (6 bytes)   inline (hot)
+      \-> TypeProfile (130107/260215 counts) = CallSite$Add2      ← 双态：两个都内联，各占一半
+
+@ 24  CallSite$Op::apply (0 bytes)     virtual call               ← 多态：放弃内联，退回虚调用
+```
+
+`TypeProfile` 就是 IC 的统计账本（type profile 由解释器/Tier3 收集，C2 编译时消费）；`(0 bytes)` + `virtual call` 表示 C2 对 megamorphic 调用点**一个字节都没内联**。这解释了一个反直觉现象：给集合框架换实现（ArrayList→LinkedList）、给策略模式加第三个实现、同一个 `Comparable.compareTo` 调用点混入两种元素类型——都可能让原本内联的热点突然"变慢 10 倍"，而且火焰图上只能看到调用者变大、看不到额外栈帧（因为没内联的调用本来就该有栈帧，反而是内联版本没有——**方法从火焰图上"消失"往往是好事，突然"出现"才是恶化信号**）。
+
+**工程结论**：① 热点路径上让每个调用点接触的类型 ≤2 种（比如按类型分流到不同方法，各自单态）；② 不必为了性能放弃接口编程——绝大多数调用点天然单态，实测差 10 倍的前提是**同一调用点 5000 万次轮转 4 个实现**，真实业务几乎只会出现在序列化、规则引擎、巨型 compareTo 混用场景；③ Lambda 与匿名类编译产物都是接口实现类，对 IC 的影响相同，性能差异在别处（invokedynamic 首次引导 vs 类加载）。
+
+```mermaid
+flowchart LR
+    A[invokeinterface 执行] --> B{"IC 缓存的 klass<br/>== 接收者 klass?"}
+    B -- 命中·单态 --> C["直接跳内联代码<br/>≈ invokestatic 成本"]
+    B -- 不命中 --> D{profile 里有几种类型?}
+    D -- "≤2 种" --> E[升级为双态 IC<br/>两分支都内联]
+    D -- ">2 种" --> F[megamorphic<br/>放弃缓存 → itable 线性扫描<br/>且 C2 拒绝内联]
+```
+
+**「追问陷阱」**
+
+1. **"那 JDK 怎么补救 megamorphic？"**——两个机制：① **CHA（Class Hierarchy Analysis）**：全类层次分析发现接口其实只有一个实现时（大量框架回调如此），直接按单态内联，但这是"激进假设"，一旦后来加载了新实现类就**去优化（deoptimize）**回解释执行——这正呼应 Q35 讲的 made not entrant；② C2 对 megamorphic 点做 **type profile 引导的 speculative 内联**失败后，会退回 vtable stub。答出"去优化闭环"才是完整答案。
+2. **"invokedynamic 调用（Lambda）走不走 IC？"**——走。indifiedy 生成的 Lambda 类实现同一函数式接口，调用点仍是 invokeinterface，IC 机制完全相同；但 Lambda 的 call site 引导（LambdaMetafactory）只发生一次，之后与匿名类无异。能把"Lambda 慢"的传言纠正到 IC 层面，说明真读过字节码。
