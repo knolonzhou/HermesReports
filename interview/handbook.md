@@ -8367,3 +8367,92 @@ new Thread(() -> {
 
 ---
 
+<a id="q131"></a>
+### Q131. synchronized 重量级锁内部的 ObjectMonitor 到底长什么样？_cxq、_EntryList、_WaitSet 三条队列各关什么人——用 jcmd 实拍 jstack 里的四种监视器写法（实测）（🏷并发 📅2026-12-24 ⭐难度5）
+
+**「考察点」** 是否只停留在"重量级锁=慢"的结论，还是真能讲清 ObjectMonitor 的三条队列（竞争队列 cxq、候选队列 EntryList、等待队列 WaitSet）如何协作；以及能否读懂 jstack 输出里 locked / waiting to lock / waiting on / waiting to re-lock 四种标记分别对应线程在哪条队列上。
+
+**「参考答案」**
+
+**基础答案：** `synchronized` 编译后是 `monitorenter`/`monitorexit` 字节码，每个 Java 对象都可以当监视器（monitor）用。锁竞争激烈、轻量级锁自旋失败后，会**膨胀**（inflate）出一个 C++ 层的 `ObjectMonitor` 对象（Q59 用 JOL 实测过 Mark Word 从无锁→轻量级→重量级的变化，本题从"膨胀之后"讲起）。ObjectMonitor 里有三个关键字段：
+- **`_owner`**：当前持锁线程；
+- **`_cxq`（Contention Queue，竞争队列）**：刚抢锁失败的线程先进这里——它是一个**后进先出（LIFO）的栈**，新来的往栈头压；
+- **`_EntryList`**：候选队列，锁释放时 owner 从 cxq 搬一批线程到这里排队，选一个 unpark 让它重新抢锁；
+- **`_WaitSet`**：调了 `wait()` 的线程待的地方——注意它**不是**在等锁，而是"已放弃锁、等 notify"。
+
+一句话总结线程旅程：**抢锁失败 → 自旋（自适应自旋）→ 自旋再失败 → 进 cxq park 挂起 → 锁释放时被搬进 EntryList → unpark 重新抢 → 抢到成为 owner；如果中途调了 wait() → 释放锁进 WaitSet → 被 notify() 搬回 cxq/EntryList 重新排队抢锁。**
+
+**深入原理：**
+
+1. **为什么抢锁失败先进 LIFO 的 cxq 而不是直接排 FIFO？** 两个原因：① 入栈是一次 CAS，比维护双向链表便宜；② LIFO 有缓存友好性——刚失败的线程数据还热，马上重试成功率高。代价是**理论上可能饿死栈底的老线程**，所以 HotSpot 在锁释放时会把 cxq 的节点搬到 EntryList（可以按策略重排），再配合 QoS 式的调度缓解。这也解释了 Q92 里公平锁的对比：**synchronized 从头到尾就没有公平模式**，插队和 LIFO 都是吞吐优先的设计。
+2. **wait() 的完整语义（本题实测重点）**：`wait()` 做三件原子的事——①把当前线程包成 ObjectWaiter 节点挂进 `_WaitSet`；②**完全释放监视器**（重入 N 次就释放 N 次，内部记 `_recursions` 以便醒来恢复）；③park 挂起。所以 wait 期间**别的线程可以进同一个 synchronized 块**——这是 wait/notify 能用作线程协作的根本前提（若 wait 不释放锁，notify 者根本进不来，自己就死锁了）。
+3. **notify() 不是"恢复执行"，只是"给参赛资格"**：`notify()` 从 WaitSet 里取一个节点（默认按等待顺序），把它**搬到 cxq**（标记 OnDeck），然后 notify 的调用者**继续持有锁**直到退出 synchronized 块。被 notify 的线程必须**重新抢到锁**才能从 wait() 返回——这和 Q92 里 Condition.signal() 把节点从条件队列搬到同步队列是同一个思想（AQS 的 Condition 就是对 monitor WaitSet 语义的 Java 层复刻 + 多队列增强）。
+4. **为什么 wait() 返回后必须用 while 重查条件？** 三层原因：①从 notify 到真正拿回锁之间有窗口期，条件可能又被第三个线程改掉（我实测里 intruder notify 之后还持锁 3 秒，期间理论上任何新线程都能进 MON2 改状态）；②虚假唤醒（spurious wakeup）是 JVM 规范明确允许的；③notifyAll 时只有一个线程能拿到锁，其余的醒来发现条件已不满足必须继续睡。
+5. **重量级锁的"重"重在哪**：进 cxq 挂起用的是操作系统的 park（Linux 上最终是 futex），一次挂起+唤醒涉及用户态↔内核态切换，微秒级开销；而轻量级锁只是一次 CAS。Q59 实测过竞争结束后锁**不降级**——ObjectMonitor 会一直留着（JDK 里有 Monitor Deflation 机制在 safepoint 时清理空闲 monitor，我的 jcmd 输出里就能看到 "Monitor Deflation Thread" 线程）。
+
+**实测记录（JDK 17.0.21，本机 jcmd <pid> Thread.print 实拍）：**
+
+实验设计：`holder` 占住监视器 MON 20 秒；`blocked-1/2` 抢 MON；另一个监视器 MON2 上 `waiter-in-monitor` 调 wait()，`intruder` 进来 notify 后故意再持锁 3 秒。程序运行中从外部抓两份线程快照：
+
+**快照①（wait 期间、notify 之前）——四种监视器标记集齐了三种：**
+
+```
+"holder"  TIMED_WAITING (parking)
+   at Q131Monitor.lambda$main$0(...)
+   - locked <0x00000000e6ccf710> (a java.lang.Object)          ← 我是 owner
+
+"blocked-1"  BLOCKED (on object monitor)
+   at Q131Monitor.lambda$main$1(...)
+   - waiting to lock <0x00000000e6ccf710>                      ← 我在 cxq/EntryList 等锁
+
+"waiter-in-monitor"  WAITING (on object monitor)
+   at java.lang.Object.wait(Native Method)
+   - waiting on <0x00000000e6da1548>                           ← 我在 WaitSet, 锁已释放
+   - locked <0x00000000e6da1548>                               ← 醒来后要恢复的就是它
+```
+
+**快照②（intruder notify 之后、退出 synchronized 之前）——第四种标记出现：**
+
+```
+"intruder"  TIMED_WAITING (parking)
+   - locked <0x00000000e6da13a8>                               ← notify 者仍持锁!
+
+"waiter-in-monitor"  BLOCKED (on object monitor)               ← 状态从 WAITING 变 BLOCKED
+   at java.lang.Object.wait(Native Method)
+   - waiting to re-lock in wait() <0x00000000e6da13a8>         ← 被 notify 了, 正在重新抢锁
+   - locked <0x00000000e6da13a8>
+```
+
+四种标记对照表（排障时直接查）：
+
+| jstack 标记 | 线程状态 | 人在哪 | 含义 |
+|---|---|---|---|
+| `- locked <addr>` | RUNNABLE/WAITING 均可 | owner | 我持有这个监视器 |
+| `- waiting to lock <addr>` | **BLOCKED** (on object monitor) | cxq / EntryList | 抢锁失败被挂起 |
+| `- waiting on <addr>` | **WAITING** (on object monitor) | WaitSet | 调了 wait()，锁已释放 |
+| `- waiting to re-lock in wait()` | **BLOCKED** (on object monitor) | 从 WaitSet 被搬回，重新抢锁中 | 已被 notify，等 owner 退出 |
+
+程序自身时间线印证第 3 点：`intruder` 在 71547ms 调 notify 并继续持锁 3 秒，`waiter-in-monitor` 直到 74547ms（intruder 释放后）才打印"从 wait 返回"——**notify 与恢复执行之间差了一次完整的抢锁**，中间隔了整整 3 秒。快照②里它显示 BLOCKED + "waiting to re-lock"，正是这 3 秒的现场。
+
+```mermaid
+flowchart LR
+    A[线程抢 synchronized] -->|CAS 成功| O[成为 _owner 执行临界区]
+    A -->|失败, 自适应自旋| A
+    A -->|自旋耗尽| C[_cxq 竞争队列 LIFO 栈 park 挂起]
+    C -->|owner 退出时搬运| E[_EntryList 候选队列]
+    E -->|unpark 重新 CAS| O
+    O -->|调用 wait| W[_WaitSet 等待队列<br/>完全释放锁 记 _recursions]
+    W -->|别的线程 notify| C2[搬回 cxq 标记 OnDeck<br/>注意: 不是恢复执行!]
+    C2 -->|等 owner 退出后重新抢锁| O
+    O -->|退出 synchronized| R[释放锁 唤醒候选者]
+```
+
+读图要点：①wait 是"让位"——从 owner 直接进 WaitSet 且锁被完全释放；②notify 只是把线程从 WaitSet 搬回竞争队列，它必须走完整的抢锁流程才能从 wait() 返回；③所有挂起都是 park（内核态切换），这就是重量级锁"重"的来源。
+
+**追问陷阱：**
+
+1. **"jstack 里一个线程为什么同时出现 locked 和 waiting to re-lock 两行？不矛盾吗？"**——不矛盾，这正是快照②的现场：locked 表示它 wait 前持有的监视器（醒来后要恢复持有的就是它），waiting to re-lock 表示它此刻正阻塞在"重新获取"这一步。能解释这个组合说明真读懂了 monitor 输出，而不是背状态表。顺带追问"BLOCKED 和 WAITING (on object monitor) 区别"——前者在 cxq/EntryList 等锁（锁被别人拿着），后者在 WaitSet 等 notify（锁是空闲的，但我不去拿）。
+2. **"wait() 为什么必须在 synchronized 里调用？直接调会怎样？"**——抛 `IllegalMonitorStateException`。深层原因是**原子性**：wait 的语义是"检查条件不满足 + 释放锁 + 挂起"三步一体。若允许无锁调用，从"检查条件"到"真正挂起"之间存在窗口，notify 可能恰好在这个窗口发出——信号丢失（lost wakeup），等待者永远睡下去。持锁调用保证了"改条件"和"notify"（另一方也持锁）之间不可能交错。这也是"await 必须在 while 里 + signal 必须持锁"这对规则的底层依据。
+
+---
+
