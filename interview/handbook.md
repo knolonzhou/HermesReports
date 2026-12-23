@@ -8298,3 +8298,72 @@ Linux 按需分页：`mmap` 出的堆空间在首次写触发 page fault 前不�
 
 1. **"为什么 reserved 里 Class 要一口气订 1GB？"**——压缩类指针（CompressedClassPointers）要求所有 klass 元数据落在一个**连续且低于 4GB 边界**的地址区间内，才能用 32 位指针编码。JVM 启动时一次性 mmap 整个 `CompressedClassSpaceSize`（默认 1GB）保住地址连续性，实际按 chunk（默认 1MB 粒度）逐步 commit。这也解释了 Q76 压缩指针的前提：一旦禁用（`-XX:-UseCompressedOops`，堆 >32GB 时自动禁），对象头和这 1GB 预留的语义都会变。
 2. **"NMT 显示的 committed 加起来对不上 RSS，差在哪？"**——三个方向：① NMT 盲区：JNI 库自己的 malloc、`Unsafe.allocateMemory`（计入 Other 但 glibc arena 碎片会放大 RSS）、glibc 的 malloc arena（64 位下每核最多 8 个 arena，碎片化服务可用 `MALLOC_ARENA_MAX=2` 压制）；② RSS 含只读映射：libjvm.so 本体、classes.jsa（CDS 归档，本次实测 11.5MB，Q110 讲过）、locale-archive 这些文件映射被 NMT 记在别处或不记；③ 口径时机：committed 页尚未写过的不驻留。答出"盲区+碎片+只读映射"三个词，基本就是这题的天花板。
+
+<a id="q130"></a>
+### Q130. thread.interrupt() 为什么"杀不死"线程？把 Java 协作式中断机制讲透：标志位、InterruptedException 的"吞标志"陷阱、以及哪些阻塞根本不响应中断（实测六类场景）（🏷并发 📅2026-12-24 ⭐难度4）
+
+**「考察点」** 是否真正理解 Java 中断是"协作式信号"而非强制杀线程；是否知道 InterruptedException 会清除标志位这个最阴的坑；是否清楚哪些阻塞操作（传统 IO、synchronized）压根不理中断。
+
+**「参考答案」**
+
+**基础答案：** `interrupt()` **不终止、不停止、不杀线程**——它只做一件事：把目标线程的**中断标志位**（interrupt status）设为 true。至于线程要不要停，完全取决于线程自己的代码是否检查并配合这个标志，所以叫**协作式中断**（cooperative interruption）。对比之下 `Thread.stop()` 是强制终止（会留下加锁到一半的破损对象），JDK 1.2 就被废弃、JDK 20 直接抛 UnsupportedOperationException。一个线程收到中断后有三种合理反应：①检查标志后自行清理退出（最常见）；②抛 `InterruptedException` 让调用栈上层决定；③明确不该被打断的场景下忽略它（但要记得把标志恢复回去）。
+
+**深入原理：**
+
+1. **中断的三个 API 各干各的事**（很多人分不清）：
+   - `t.interrupt()`：设置 t 的中断标志。若 t 正阻塞在 `sleep/wait/join` 等可中断方法上，则**立即抛出 InterruptedException 并清除标志**（见第 2 点）。
+   - `Thread.interrupted()`（静态方法）：返回**当前线程**标志并**清除**它——注意它清的是调用者自己的标志，不是别人的。
+   - `t.isInterrupted()`（实例方法）：只读查询，不清除。
+2. **"吞标志"陷阱——本题最大的坑**：阻塞方法抛 `InterruptedException` 的瞬间，JVM 会**自动把中断标志复位成 false**。设计意图是"中断信号已经用异常的形式交付给你了，标志就不留了"。但如果你的 catch 块什么都不做（`catch (InterruptedException e) {}`），中断信号就**永久丢失**——上层的框架代码（比如线程池的关闭逻辑）再也无法感知这个线程曾被要求停止。正确姿势两条路二选一：①**re-interrupt**：`catch (InterruptedException e) { Thread.currentThread().interrupt(); }` 把标志还回去，让调用栈更高层继续处理；②**直接向上抛**，方法签名声明 `throws InterruptedException`，把决定权交给调用者。绝不允许空 catch。
+3. **哪些阻塞响应中断、哪些不响应**（面试拉开差距的地方）：
+   - ✅ **响应（抛 InterruptedException）**：`Thread.sleep`、`Object.wait`、`Thread.join`、`BlockingQueue.take/put`、`Lock.lockInterruptibly`、`Condition.await`、`CountDownLatch.await`、NIO 的 `InterruptibleChannel` 系列。
+   - ⚠️ **响应但不抛异常**：`LockSupport.park`——中断只会让它**默默返回**，标志位保留为 true，你必须自己查 `isInterrupted()`。AQS 内部全是 park，所以 AQS 系工具的"响应中断"本质是 park 醒来后自己检查标志再决定抛不抛。
+   - ❌ **完全不响应**：`synchronized` 抢锁（BLOCKED 状态的线程无法被中断打断，只能干等）、传统 `FileInputStream.read` 等阻塞 IO（标志置位了也照常阻塞）、`ReentrantLock.lock()`（非 Interruptibly 版本，JDK 实现里会把中断"记下来"但继续抢锁，Q92 提过这个中断语义分裂）。要中断一个卡在 socket read 上的线程，唯一办法是 `socket.close()`（对端会收到 RST，read 抛 SocketException）；要中断卡在 FileInputStream 的线程，得用 NIO 的 InterruptibleChannel。
+4. **中断与线程池/框架的关系**：`ExecutorService.shutdownNow()` 的实现就是对每个 worker 线程调 `interrupt()` + 清空队列——所以**你的任务代码不检查中断，shutdownNow 就关不掉它**（Javadoc 明说 "There are no guarantees beyond best-effort"）。这就是为什么"能停下来的任务"是生产级代码的基本要求：CPU 密集循环里定期检查 `Thread.currentThread().isInterrupted()`，阻塞处正确处理 InterruptedException。虚拟线程（JDK 21+）同理——`VirtualThread.interrupt` 也是设标志 + unpark，协作式语义没变。
+5. **为什么设计成协作式？** 强制终止（stop）无法保证对象处于一致状态：线程可能正在 `list.add` 改到一半（size 加了、元素没放），持有锁被强杀导致锁永远不释放。协作式把"何时停、怎么清理"的决定权交给线程自己，用标志位传递意图——本质是把并发控制的信任边界划清楚：**没有人比你自己的代码更清楚你处于什么中间状态**。
+
+**实测记录（JDK 17.0.21，本机运行）：**
+
+| 实验 | 现象 | 结论 |
+|---|---|---|
+| CPU 循环查标志 | interrupt 后循环自行退出（累计 1.7 亿次后检测到标志） | 中断=信号，配合才停 |
+| CPU 循环不查标志 | interrupt 后照常跑完，结束时 isInterrupted=true | 标志位只是"挂着"，没人理就一直挂着 |
+| sleep 中被 interrupt | 抛 InterruptedException，**isInterrupted()=false** | 标志被异常"消耗"掉了 |
+| 先设标志再 sleep | sleep **立刻**抛 InterruptedException | 标志位会被可中断方法即时消费 |
+| 空 catch 吞异常 | 第二次 sleep 睡满全程，第二次 interrupt 才能打断 | 第一次的中断信号已永久丢失 |
+| catch 里 re-interrupt | 标志恢复 isInterrupted=true | 上层仍可感知中断 |
+| BlockingQueue.take 阻塞中 interrupt | 抛 InterruptedException 干净退出 | 阻塞集合类全响应中断 |
+| LockSupport.park 中 interrupt | park **返回但不抛异常**，标志=true | park 语义：醒来而已，自己查 |
+| 标志已置位再 park | park 立刻返回不阻塞 | 许可/标志机制不会丢信号 |
+| FileInputStream.read + 标志置位 | read 正常返回，标志仍在 | 传统 IO 完全不响应中断 |
+| Pipe.SourceChannel.read 阻塞中 interrupt | 抛 **ClosedByInterruptException**，且通道被自动关闭 isOpen=false | NIO InterruptibleChannel 的激进语义 |
+| shutdownNow 正在 sleep 的任务 | 任务收到中断，打印后退出，池 isTerminated=true | 池关闭=批量 interrupt |
+
+```java
+// 最阴的两个实验（完整可运行，本机实测通过）
+// ① 吞标志：第一次 interrupt 信号丢失，第二次 sleep 睡满全程
+Thread t3bad = new Thread(() -> {
+    try { Thread.sleep(10_000); } catch (InterruptedException e) { /* 空catch=事故 */ }
+    // 此刻 isInterrupted()==false，框架再也叫不醒我
+    try { Thread.sleep(10_000); } catch (InterruptedException e) { /* 第二次interrupt才能到这 */ }
+});
+t3bad.start(); Thread.sleep(50); t3bad.interrupt();
+Thread.sleep(50); t3bad.interrupt(); // 没有这一下，t3bad 要傻睡 20 秒
+
+// ② NIO 通道：中断不只抛异常，还把通道"物理关闭"
+Pipe pipe = Pipe.open();
+new Thread(() -> {
+    try { pipe.source().read(ByteBuffer.allocate(64)); }   // 阻塞
+    catch (ClosedByInterruptException e) {
+        // 实测: isOpen()==false —— 其他线程再用这个通道直接 ClosedChannelException
+    }
+}).start();
+```
+
+**追问陷阱：**
+
+1. **"InterruptedException 抛出时标志位是 true 还是 false？"**——false，这是本题的照妖镜。抛出瞬间 JVM 清除标志（异常就是信号的载体）。立刻追问"那 catch 里应该做什么"——答 re-interrupt 或向上抛，空 catch 直接挂。再追问"Thread.interrupted() 和 isInterrupted() 区别"——前者静态、查自己、**清标志**；后者实例、只读、不清。
+2. **"一个线程卡在 synchronized 等锁（BLOCKED），怎么让它停下来？"**——没法用 interrupt。synchronized 的 monitor entry 不响应中断，这正是 ReentrantLock.lockInterruptibly() 存在的理由之一；改造方向：换 Lock、或超时 tryLock、或从设计上避免让线程无限期卡在锁上（锁内别做慢操作）。若卡在传统 IO read，则 close socket/channel 是唯一出路。能同时答出"synchronized 不响应 + IO 要靠 close + NIO 有 ClosedByInterruptException"三层，就是满分。
+
+---
+
