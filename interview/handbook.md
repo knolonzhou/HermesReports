@@ -62,6 +62,9 @@
 - [Q91. CountDownLatch、CyclicBarrier、Semaphore 三者怎么选？底层凭什么都是 AQS——共享模式与 PROPAGATE 传播唤醒](#q91)（📅2026-12-10 ⭐4）
 - [Q92. ReentrantLock 公平锁为什么默认不启用？实测吞吐差 500 倍——"插队"赚在哪？Condition 双队列协作](#q92)（📅2026-12-10 ⭐4）
 - [Q93. 线上接口全部卡死怀疑死锁：定位工具链、jstack 输出读法与四条件工程破法（实测）](#q93)（📅2026-12-10 ⭐4）
+- [Q130. thread.interrupt() 为什么"杀不死"线程？协作式中断机制：标志位、InterruptedException 吞标志陷阱、哪些阻塞不响应中断（实测六类场景）](#q130)（📅2026-12-24 ⭐4）
+- [Q131. ObjectMonitor 到底长什么样？_cxq、_EntryList、_WaitSet 三条队列各关什么人——jcmd 实拍 jstack 四种监视器写法（实测）](#q131)（📅2026-12-24 ⭐5）
+- [Q132. java.util.Timer 早就该退休了：一个异常凭什么让整个定时器瘫痪？STPE 就没这问题吗？fixedRate vs fixedDelay 实测时间轴](#q132)（📅2026-12-24 ⭐4）
 
 ### 算法·LeetCode 高频题
 - [Q4. 无重复字符的最长子串（LC3）](#q4)（📅2026-10-24 ⭐3）
