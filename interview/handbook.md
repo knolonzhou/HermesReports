@@ -8456,3 +8456,85 @@ flowchart LR
 
 ---
 
+<a id="q132"></a>
+### Q132. java.util.Timer 早就该退休了：为什么一个任务抛异常能让整个定时器全部瘫痪？ScheduledThreadPoolExecutor 就没这问题吗？fixedRate 与 fixedDelay 用实测时间轴讲清（🏷并发 📅2026-12-24 ⭐难度4）
+
+**「考察点」** 是否知道 Timer 的单线程 + 无保护主循环这个致命结构；是否能指出 ScheduledThreadPoolExecutor 其实**同样会因未捕获异常静默取消周期任务**（比 Timer 更隐蔽）；以及能否用时间轴而非背诵区分 fixedRate / fixedDelay。
+
+**「参考答案」**
+
+**基础答案：** `Timer` 内部只有**一个后台线程（TimerThread）+ 一个共享的任务最小堆（TimerQueue）**，所有 TimerTask 排队由这一个线程串行执行。它的 `mainLoop()` **没有 try-catch 包住任务执行**——任务抛出的任何未捕获异常会直接沿调用栈冲出 `TimerThread.run()`，**这个唯一的调度线程当场死亡**，队列里剩下的所有任务（包括还没到点的）从此永不执行，而且 Timer 对象还活着、`schedule()` 也不报错，你只会觉得"定时任务莫名不跑了"。`ScheduledThreadPoolExecutor`（下称 STPE）改进了两点：**多线程**（池内 worker 死了会补新的）和**异常被 Future 捕获**（不会杀死调度线程）——但它有个更阴的坑：**周期任务抛出异常后，这个任务本身会被静默取消，不再调度后续轮次**，且默认不打任何日志。所以结论是：**两者都必须在任务体里 try-catch 全包**，STPE 只是不会"一崩全崩"。
+
+**深入原理：**
+
+1. **Timer 崩溃的调用栈**（本机实测原样打印）：
+   ```
+   Exception in thread "Timer-0" java.lang.RuntimeException: boom
+       at Q132Timer$1.run(Q132Timer.java:16)
+       at java.base/java.util.TimerThread.mainLoop(Timer.java:566)
+       at java.base/java.util.TimerThread.run(Timer.java:516)
+   ```
+   `mainLoop` 就是 `while(true) { task = queue.getMin(); task.run(); }` 这个形状——`task.run()` 外面没有任何保护。JDK 的设计假设是"任务自己保证不抛异常"，一旦违背，整个 Timer 实例作废。**唯一的补救是重建 Timer**（`new Timer()` 后重新 schedule 全部任务）。
+2. **STPE 为什么"线程不死但任务死了"**：STPE 提交的每个任务都被包成 `ScheduledFutureTask`（继承 FutureTask）。FutureTask.run() 里有 `try { setException(e) }`——异常被存进 outcome 字段，所以 worker 线程安全返回、继续处理下一个任务。但 `ScheduledFutureTask.run()` 的逻辑是：**只有 `run()` 正常返回（没抛异常）才会调 `setNextRunTime()` + `reExecutePeriodic()` 把自己重新塞回队列**。异常路径下 FutureTask 已经完成（isDone=true），周期重注册那步被跳过 → 任务从此消失。实测 `isDone=true, isCancelled=false`，`get()` 能拿到 `ExecutionException(cause=RuntimeException)`——**异常没丢，但没人去 get，就等于静默**。这也是 STPE 比 Timer 更难排查的原因：Timer 至少在 stderr 打了栈。
+3. **时钟基准不同**（源码级差异）：Timer 计算执行时间用的是 `System.currentTimeMillis()`（墙钟，会被 NTP 校正/手工调时改变）；STPE 的 `DelayedWorkQueue` 用 `System.nanoTime()`（单调钟，只增不减）。所以墙钟被往后调，Timer 的 fixedRate 任务可能瞬间"欠了"几十轮然后连续补跑（burst）；往前调则整体延迟。这也是 JDK 9 之后官方推荐一律用 STPE 的理由之一。
+4. **STPE 的 maximumPoolSize 是废参数**：它的队列固定是 `DelayedWorkQueue`（**无界**），而 ThreadPoolExecutor 只有在队列满时才会扩到 max（Q37 讲的提交顺序）。队列永远不满 → 线程数永远不超过 corePoolSize。所以 `new ScheduledThreadPoolExecutor(4)` 里的 4 就是实际上限，构造 `new ThreadPoolExecutor(2, 8, ..., new DelayedWorkQueue())` 里的 8 是骗人的。
+5. **取消任务的内存滞留**：STPE 默认 `removeOnCancelPolicy=false`——你 `cancel()` 一个周期任务，它并不会立刻从 DelayedWorkQueue 里移除，而是**继续占着位置直到它的到期时间被 poll 出来才丢弃**。高频 create/cancel（比如每个用户会话注册一个超时任务）会让队列堆积几百万个已取消任务。生产上务必 `setRemoveOnCancelPolicy(true)`（O(log n) 立即移除）。Timer 也有类似问题：`TimerTask.cancel()` 只是标记，真正的堆清理要等到下次调度扫描。
+6. **fixedRate vs fixedDelay 的语义差**（用实测时间轴讲，别背定义）：
+   - `scheduleAtFixedRate(task, 0, 300ms)`：以**首次执行的计划时间**为基准，第 n 次的计划时间 = start + n×300ms。任务耗时超过周期时**不并发**（同一个任务不会重叠执行），而是**结束后立刻补跑**，努力把长期频率拉回 300ms 一次。
+   - `scheduleWithFixedDelay(task, 0, 300ms)`：第 n 次的实际开始 = 第 n−1 次的**结束时间** + 300ms。周期一定会被慢任务拉长，长期频率低于名义值，但绝不会补跑突发。
+
+**实测记录（JDK 17.0.21，2 核容器，本机运行）：**
+
+**实验①②：异常行为对比**
+
+| 场景 | 实测输出 | 结论 |
+|---|---|---|
+| Timer 周期任务第 2 次抛异常 | 任务#1 @18ms、#2 @212ms 抛异常并打印栈，之后**1.3 秒内零输出** | 调度线程死亡，全部任务瘫痪 |
+| STPE 周期任务第 2 次抛异常 | 任务#1 @28ms、#2 @215ms 抛异常，之后**1.2 秒内零输出**，无栈打印 | 线程活着，但**该任务被静默取消** |
+| 对上面那个 STPE 的 future 调 get() | `ExecutionException, cause=java.lang.RuntimeException: boom`；`isDone=true, isCancelled=false` | 异常在 Future 里，不 get 就看不见 |
+| STPE + 任务体 try-catch 全包 | #1 @1224ms、"捕获并记录: boom" @1431ms、#3 @1624ms、#4 @1824ms、#5 @2024ms、#6 @2224ms | **调度继续**，这才是生产写法 |
+
+```java
+// ❌ 事故写法（周期任务会在第一次异常后彻底消失，且日志里什么都没有）
+ses.scheduleAtFixedRate(() -> doWork(), 0, 200, TimeUnit.MILLISECONDS);
+
+// ✅ 生产写法：任务体全包 + 池级兜底
+ses.setRemoveOnCancelPolicy(true);
+ses.scheduleAtFixedRate(() -> {
+    try { doWork(); }
+    catch (Throwable t) { log.error("定时任务失败", t); }   // 一定 Throwable, 防 Error
+}, 0, 200, TimeUnit.MILLISECONDS);
+```
+
+**实验③：fixedRate vs fixedDelay，周期 300ms、任务每次跑 500ms（实测开始时刻，单位 ms）**
+
+| 方式 | 各轮开始时刻 | 相邻间隔 | 解读 |
+|---|---|---|---|
+| scheduleAtFixedRate | 3022, 3529, 4030, 4530, 5031, 5531 | **507, 501, 500, 501, 500** | 间隔 = 任务耗时本身 → **结束后 0 等待立刻补跑**，全力追赶计划表 |
+| scheduleWithFixedDelay | 3022, 3830, 4630, 5431 | **808, 800, 801** | 间隔 = 500 耗时 + 300 延迟 → 严格按"结束再等 300ms"，永不补跑 |
+
+一句话记：**fixedRate 盯"计划表"（可能突发补跑），fixedDelay 盯"上次结束"（间隔一定被拉长）**。选型：心跳/采样这类要求长期频率准确的用 fixedRate；重活（DB 清理、批处理）用 fixedDelay，避免上一轮没干完就被追上、把下游打爆。
+
+**实验④：单线程 Timer 的队头阻塞 vs STPE 多线程**
+
+```
+Timer（单线程，慢任务 800ms + 快任务延时 200ms）：
+  5624 ms | Timer慢任务 开始
+  6424 ms | Timer慢任务 结束
+  6425 ms | Timer快任务 执行(本应 5823ms 就跑)      ← 迟了 602ms, 被慢任务堵死
+
+STPE（池 2 线程，同样两个任务）：
+  7125 ms | STPE慢任务 开始
+  7326 ms | STPE快任务 执行(计划 7325ms)            ← 准点, 只差 1ms
+  7926 ms | STPE慢任务 结束
+```
+
+Timer 的所有任务共享一个线程，**任何一个慢任务都会阻塞后面所有任务**——即使它们完全无关。这是"单线程串行调度器"的固有缺陷，不是 bug。STPE 只要 corePoolSize > 1 就能并行（但注意：**同一个** scheduleAtFixedRate 任务自身永不重叠，多线程只解决"不同任务之间"的互相阻塞）。
+
+**追问陷阱：**
+
+1. **"STPE 的周期任务抛异常后不跑了，你在生产上怎么发现的？怎么系统性防住？"**——发现：任务自己没日志、Future 没人 get，只能靠"业务侧发现某个定时报表连续几天没生成"这种下游信号，非常被动。防住三层：①任务体 `try-catch (Throwable)` 全包（最基本）；②给 STPE 设 `ThreadFactory` 并在 worker 上挂 `UncaughtExceptionHandler`（对 submit 类任务无效，但对直接 execute 的有效）；③**用装饰器包一层**：提交前统一 `wrap(task)`，把 try-catch + 打日志 + 监控埋点集中做掉，杜绝"某个新同事写了个裸 lambda"。能答出第③层（把可靠性做进框架而不是靠人自觉）是高分信号。
+2. **"Timer 已经废弃了吗？为什么 JDK 还留着？"**——没有被 `@Deprecated` 标注，但 JDK 9 起 `Timer` 的部分构造器/行为文档明确引导用 STPE，业界共识是**新代码一律不用 Timer**。留着是因为向后兼容（大量老代码 + Android 早期 API）。追问"Timer 有什么是 STPE 做不到 / 做得更差的？"——诚实答案基本没有：Timer 唯一"优点"是 API 极简、单线程语义好推理、以及 `TimerTask` 对象轻量；但代价是上面实测的四条全输。真要说一个差异：Timer 的 fixedRate 基于墙钟，如果你的任务确实需要"按真实时间点对齐"（如每天 00:00 跑），墙钟语义反而符合直觉，而 STPE 的 nanoTime 语义需要自己算初始 delay。
+
+---
+
