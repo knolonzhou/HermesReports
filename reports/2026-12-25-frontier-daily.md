@@ -16,7 +16,7 @@
 
 ### 🔬 深度解析 | Neutrino-2：把 26B 前沿推理模型塞进 4.8GB——以及一个诚实的第三方审计
 
-**🎯 30 秒版本**：Fermion Research 在 12 月 24 日发布 [Neutrino-2](https://www.fermionresearch.com/research/neutrino-2/)（HN 592 分）：把 Thinking Machines Lab（Mira Murati 创办的 AI 实验室）的开源推理模型 Inkling-2-Mini（26.4B 参数）压缩到 **4.8GB**——每个参数平均只占 **1.45 bit**（正常 16-bit 存储是它的 11 倍）。无风扇的 16GB MacBook Air 上持续 102 tok/s，131K 上下文只吃 6.3GB 内存。更难得的是第二天就出现一篇[独立审计](https://dev.to/frankchu/145-bits-per-parameter-neutrino-2-audited-5o2)，把营销数字逐个重算——结论是"真材实料，但话术挑了最好看的分母"。
+**🎯 30 秒版本**：Fermion Research 在 12 月 23 日发布 [Neutrino-2](https://www.fermionresearch.com/research/neutrino-2/)（HN 592 分）：把 Thinking Machines Lab（Mira Murati 创办的 AI 实验室）的开源推理模型 Inkling-2-Mini（26.4B 参数）压缩到 **4.8GB**——每个参数平均只占 **1.45 bit**（正常 16-bit 存储是它的 11 倍）。无风扇的 16GB MacBook Air 上持续 102 tok/s，131K 上下文只吃 6.3GB 内存。更难得的是第二天就出现一篇[独立审计](https://dev.to/frankchu/145-bits-per-parameter-neutrino-2-audited-5o2)，把营销数字逐个重算——结论是"真材实料，但话术挑了最好看的分母"。
 
 ![Neutrino-2 官方发布图](assets/2026-12-25/neutrino2-og.jpg)
 
@@ -27,7 +27,7 @@
 **关键数字给参照系**：
 - **4.8GB** ≈ 一部高清电影的体积，却装下了打赢 142 倍大小（675B 的 Mistral-Large-3）的推理模型；
 - 九个基准平均保留官方发布版 **98.8%** 的精度（86.97% vs 88.01%），11,689 条测试提示词**零复读死循环**（低比特模型最常见的翻车方式）；
-- 无风扇 M5 MacBook Air 上 **102 tok/s**（比阅读速度快十几倍），纯 CPU 也有 17.3 tok/s；单张 H100 服务吞吐 1,640 tok/s；
+- 无风扇 M5 MacBook Air 上 **102 tok/s**（比阅读速度快十几倍），纯 CPU 也有 17.3 tok/s；单张 H100 服务吞吐 2,073 tok/s（batch 288）；
 - 对比昨天报过的 Inferrax（23GB 跑 95B MoE）和今天的 Loyal Puli 1.5（6.9GB 跑 30B，见下文 B 档）——**"前沿级推理进笔记本"在 48 小时内连着出了三个方案**，本地小模型军备竞赛明显在加速。
 
 ```mermaid
@@ -125,7 +125,7 @@ flowchart LR
 | 4.1 | 2026-06 | 2027-07-31 | 过渡选项 |
 | 4.2 | 2026-11（当前） | 2027-12-31 | 支持窗口最长 |
 
-**为什么现在变、谁受影响**。之前是什么样——Spring Boot 3.x 时代 OSS 支持窗口约 13-18 个月，团队习惯了"大版本拖一年再升"。为什么变——4.x 起 Spring 加快发版节奏（4.1 半年后就来、4.2 又半年），窗口没变长但版本跑得更快，"拖延升级"的成本上升。变了之后谁受影响——所有 4.0 生产用户。好消息是升级路径平缓：**4.0 和 4.1 共享 Spring Framework 7.0.x**，从 4.0 升 4.1 是次版本升级而不是平台迁移；如果只安排一次升级，直接上 4.2（支持到 2027 年底）更划算。配套动作：Spring for Apache Kafka 昨天刚发了 4.2.1/4.1.4/4.0.10 三线维护版（4.0.10 大概率是最后的免费 OSS 版本之一，[官方博客](https://spring.io/blog/2026/12/22/this-week-in-spring-december-22nd-2026)）。**建议本周就做**：`mvn dependency:tree | grep spring-boot` 确认线上版本，把升级排进 1 月第一个迭代。
+**为什么现在变、谁受影响**。之前是什么样——Spring Boot 3.x 时代 OSS 支持窗口约 13-18 个月，团队习惯了"大版本拖一年再升"。为什么变——4.x 起 Spring 加快发版节奏（4.1 半年后就来、4.2 又半年），窗口没变长但版本跑得更快，"拖延升级"的成本上升。变了之后谁受影响——所有 4.0 生产用户。好消息是升级路径平缓：**4.0 和 4.1 共享 Spring Framework 7.0.x**，从 4.0 升 4.1 是次版本升级而不是平台迁移；如果只安排一次升级，直接上 4.2（支持到 2027 年底）更划算。配套动作：Spring for Apache Kafka 上周（12-17）发了 4.2.1/4.1.4/4.0.10 三线维护版（4.0.10 大概率是最后的免费 OSS 版本之一，[官方博客](https://spring.io/blog/2026/12/22/this-week-in-spring-december-22nd-2026)）。**建议本周就做**：`mvn dependency:tree | grep spring-boot` 确认线上版本，把升级排进 1 月第一个迭代。
 
 - 📎 [HeroDevs EOL 全文](https://www.herodevs.com/blog-posts/spring-boot-4-0-end-of-life) · [CVE-2026-59414 详情](https://www.herodevs.com/vulnerability-directory/cve-2026-59414) · [Spring 各版本 EOL 日期表](https://www.herodevs.com/blog-posts/spring-boot-versions-eol-dates-and-latest-releases-april-2026)
 
