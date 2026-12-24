@@ -2,7 +2,7 @@
  "name": "保守党模拟盘",
  "start_date": "2026-10-28",
  "initial_capital": 1000.0,
- "cash": 274.1430714702947,
+ "cash": 274.14938051632305,
  "holdings": [
   {
    "code": "515100",
@@ -306,6 +306,13 @@
    "cash": 274.14,
    "market_value": 728.95,
    "return_pct": 0.309
+  },
+  {
+   "date": "2026-12-24",
+   "equity": 1002.26,
+   "cash": 274.15,
+   "market_value": 728.11,
+   "return_pct": 0.226
   }
  ],
  "trades": [
@@ -328,5 +335,5 @@
    "amount": 82.26
   }
  ],
- "updated_at": "2026-12-23T16:30:36"
+ "updated_at": "2026-12-24T16:30:36"
 }
