@@ -8726,3 +8726,68 @@ sequenceDiagram
 2. **"JDK 代理和 CGLIB 代理构建的链是同一条吗？差别在哪一层？"**——链完全相同（都是 `AdvisedSupport#getInterceptorsAndDynamicInterceptionAdvice` 产出、`ReflectiveMethodInvocation` 驱动），差别只在**链的入口**：JDK 代理在 `JdkDynamicAopProxy#invoke`（InvocationHandler）里创建 invocation；CGLIB 在 `DynamicAdvisedInterceptor#intercept` 里创建（实测输出的 invocation 类名 `CglibAopProxy$CglibMethodInvocation` 就是它的子类，额外处理了 equals/hashCode 和 protected 方法）。由此可推出两个经典结论：①JDK 代理只拦**接口方法**，目标类没实现接口的方法永远拦不到；②CGLIB 靠子类覆写，**final 方法/final 类无法代理**（覆写不了），private 方法同理（子类看不见）。
 
 ---
+
+<a id="q135"></a>
+### Q135. @ConditionalOnMissingBean 凭什么"用户定义了就让步"？从 DeferredImportSelector 的延迟注册时序讲清自动配置为什么总在用户 Bean 之后评估——附 ConditionEvaluationReport 实测（🏷Spring 📅2026-12-25 ⭐难度5）
+
+**「考察点」** 是否理解 @ConditionalOnMissingBean 的正确性完全依赖**评估时序**（自动配置必须最后解析）；是否知道 Boot 3 的自动配置注册文件已从 spring.factories 换成 `AutoConfiguration.imports`；会不会用 ConditionEvaluationReport 排查"我的 Bean 怎么没生效/怎么被覆盖了"。
+
+**「参考答案」**
+
+**基础答案：** `@ConditionalOnMissingBean` 的语义是"**评估这一刻**容器里没有同类型 Bean 才注册我"。它能做到"用户优先"，靠的不是聪明，而是**时序保证**：自动配置类通过 `AutoConfigurationImportSelector`（一个 **DeferredImportSelector**）注册，Spring 的 `ConfigurationClassParser` 会**先解析完所有普通 @Configuration（用户配置）**，最后才处理 deferred 队列里的自动配置。所以轮到评估 `@ConditionalOnMissingBean` 时，用户的 Bean 定义已经全部进了 `BeanDefinitionRegistry`——查得到，就让步。实测（用户定义了 `CustomGreeter`，自动配置里有 `@ConditionalOnMissingBean Greeter defaultGreeter()`）：
+
+```text
+=== [1] 容器里的 Greeter 是谁？ ===
+  CustomGreeter -> user-defined-greeter        ← 用户的赢了
+=== [3] ConditionEvaluationReport 实测输出 ===
+  [NO-MATCH] demo.Q135$MyAutoConfig#defaultGreeter
+    - OnBeanCondition: @ConditionalOnMissingBean (types: demo.Q135$Greeter; SearchStrategy: all)
+      found beans of type 'demo.Q135$Greeter' greeter     ← 报告明说了：找到用户的 greeter，我退出
+```
+
+**深入原理：**
+
+**① 自动配置的完整发现链路（Boot 3.x）。** `@SpringBootApplication` → `@EnableAutoConfiguration` → `@Import(AutoConfigurationImportSelector.class)`。selector 启动时读取 **所有 jar** 的 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`（一行一个类名；Boot 2.7 前是 spring.factories 的 `EnableAutoConfiguration` key，2.7 引入新文件、3.0 彻底移除旧路径）。读进来的上百个候选类还要过三道闸：**排除**（exclude/excludeName）→ **AutoConfigurationImportFilter**（`OnClassCondition`/`OnBeanCondition`/`OnWebApplicationCondition` 的批量快速过滤版，用 `META-INF/spring-autoconfigure-metadata.properties` 预生成的元数据，**不加载类字节码**就筛掉大部分，这是启动提速的关键）→ **@Conditional 逐个精确评估**。
+
+**② 条件评估发生在"注册 BeanDefinition"时，不是"实例化 Bean"时。** `ConditionEvaluator#shouldSkip` 在 `ConfigurationClassBeanDefinitionReader#loadBeanDefinitions` 阶段调用；`OnBeanCondition` 查的是 **BeanDefinitionRegistry 里已有的定义**（含 FactoryBean 的类型推断），所以它只认识"已注册的类型"。两个直接推论：
+- **手动 `ctx.registerBean()` 注册的 Bean 若在 refresh 后才加，条件评估早就结束了**，@ConditionalOnMissingBean 看不见它；
+- **两个自动配置类互相之间的 OnBean 判断也有顺序问题**——同批 deferred 配置按 `@AutoConfigureOrder/@AutoConfigureAfter/@AutoConfigureBefore` 排序后再评估，starter 之间"谁提供默认 Bean、谁定制它"就是靠这个排序协议（如 `DataSourceAutoConfiguration` 声明在 `HibernateJpaAutoConfiguration` 之前）。
+
+**③ Condition 接口本身很薄。** 一切 @ConditionalOnXxx 都是 `@Conditional(具体Condition类)` 的组合注解，`Condition#matches(context, metadata)` 拿到的是 `ConditionContext`（可访问 BeanFactory、Environment、ClassLoader、ResourceLoader）和注解元数据。`@ConditionalOnClass(name="redis.clients.jedis.Jedis")` 的实现就是 `ClassUtils.isPresent()` 试探加载。实测三种条件的命中情况：
+
+```text
+containsBean('featureService') = true    ← @ConditionalOnProperty(demo.feature.flag=on) 命中（系统属性也算）
+containsBean('redisClientStub') = false  ← @ConditionalOnClass 找不到 Jedis 类，整个配置类跳过
+```
+
+注意 OnClassCondition 必须用 `name=` 字符串形式或放在**类级**注解上——如果写在 @Bean 方法参数里直接 import 那个类，配置类加载时就会 NoClassDefFoundError（这也是为什么自动配置类的方法签名里尽量不出现可选依赖类型，改用 `ObjectProvider<T>`）。
+
+**④ --debug 条件评估报告就是 ConditionEvaluationReport。** 启动加 `--debug` 打印的 "CONDITIONS EVALUATION REPORT"（Positive matches / Negative matches / Exclusions / Unconditional classes 四段）数据源就是 `ConditionEvaluationReport`——每个 Condition 评估时把 outcome 记录进这个单例（挂在 BeanFactory 上）。生产排查"为什么我的 starter Bean 没生效"，第一动作就是看这份报告里对应 source 的 Negative match 原因，比肉眼 diff 配置快一个量级。实测代码（不依赖 --debug，程序内直接读）：
+
+```java
+ConditionEvaluationReport report = ConditionEvaluationReport.get(
+        (ConfigurableListableBeanFactory) ctx.getBeanFactory());
+report.getConditionAndOutcomesBySource().forEach((source, co) -> {
+    if (!co.isFullMatch()) System.out.println("[NO-MATCH] " + source);
+    // co.forEach(c -> c.getOutcome().getMessage())  ← 每条注解的具体原因
+});
+```
+
+```mermaid
+flowchart TD
+    A["@SpringBootApplication<br/>@EnableAutoConfiguration"] --> B["AutoConfigurationImportSelector<br/>(DeferredImportSelector)"]
+    B --> C["读所有 jar 的<br/>META-INF/spring/...AutoConfiguration.imports<br/>(Boot 3; 2.7 前是 spring.factories)"]
+    C --> D["AutoConfigurationImportFilter<br/>用预生成 metadata 批量粗筛<br/>不加载类字节码"]
+    D --> E["AutoConfigurationSorter<br/>@AutoConfigureOrder/After/Before 排序"]
+    E --> F["ConditionEvaluator.shouldSkip<br/>逐个精确评估 @ConditionalOnXxx"]
+    G["用户 @Configuration<br/>先被 ConfigurationClassParser 解析<br/>BeanDefinition 已注册"] -.时序保证.-> F
+    F -->|通过| H[注册自动配置 BeanDefinition]
+    F -->|不通过| I["ConditionEvaluationReport<br/>记录 NO-MATCH 原因<br/>(--debug 报告来源)"]
+```
+
+**追问陷阱：**
+
+1. **"@ConditionalOnMissingBean 按什么匹配？用户定义的是子类/实现类算不算？按名字还是按类型？"**——默认 `SearchStrategy.ALL` + **按类型匹配（含父类型/接口）**：实测自动配置声明的是接口 `Greeter`，用户注册的实现类 `CustomGreeter` 照样触发让步（报告原文 `found beans of type 'demo.Q135$Greeter' greeter`）。可以细化：`value=`/`ignored=` 指定类型、`name=` 按 Bean 名、`annotation=` 按注解、`parameterizedContainer=` 处理 `Bean<Foo>` 这种泛型工厂。追问连环炮："两个 starter 都用 @ConditionalOnMissingBean 提供同类型 Bean 会怎样？"——先被评估的注册成功，后者看到已存在而让步，**结果由 @AutoConfigureOrder 排序决定而非 classpath 顺序**；如果两个都是用户配置（非自动配置），那就是普通的同类型双 Bean，@Autowired 时报 `NoUniqueBeanDefinitionException`（Q21 的知识）。
+2. **"自动配置类上的 @ConditionalOnClass 为什么不会让 Spring 加载那个缺失的类？ASM 在这里干什么？"**——Spring 解析配置类时用 **ASM 直接读 .class 文件的字节码元数据**（`SimpleMetadataReader`），不经过类加载器，所以能"看到"注解值而不触发 `NoClassDefFoundError`。@ConditionalOnClass 的 value 是 `Class<?>` 类型，看似会加载——实际注解元数据里的类名以**字符串**形式存储（ASM 读到的是描述符 `Lredis/clients/jedis/Jedis;`），`OnClassCondition` 拿到字符串后用 `ClassUtils.isPresent()`（try-catch 包住 `Class.forName`）探测。能答出"ASM 读元数据 + 类名字符串化 + isPresent 试探"三层，这题就是满分。反向追问："那自动配置类的 @Bean 方法参数里写了缺失类型会怎样？"——方法签名在配置类**被加载时**就要解析参数类型，直接炸 NoClassDefFoundError；所以官方 starter 一律把可选依赖藏在方法体内部或用 `ObjectProvider`。
+
+---
