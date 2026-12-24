@@ -60,8 +60,11 @@ def extract_capacity(text):
 
 NEW_ANCHOR_RE = re.compile(r'\[([^\]]{6,200})\]\((?:https?:)?//www\.smzdm\.com/p/(\d+)/\)')
 NEW_PRICE_RE = re.compile(r'¥\s*([0-9][0-9,\.]*)')
-NEW_DATE_RE = re.compile(r'(\d{2}-\d{2})(?![\d-])')
+# YY-MM-DD footer date = deal from a previous year (smzdm shows MM-DD only for current year)
+NEW_YMD_RE = re.compile(r'(?<![\d-])(\d{2})-(\d{2})-(\d{2})(?![\d-])')
+NEW_DATE_RE = re.compile(r'(?<![\d-])(\d{2}-\d{2})(?![\d-])')
 NEW_TIME_RE = re.compile(r'(?<![\d:])(\d{2}:\d{2})(?!\d)')
+_CUR_Y2 = time.strftime('%y')
 
 
 def parse_file_v2(txt, mtime, query):
@@ -86,8 +89,13 @@ def parse_file_v2(txt, mtime, query):
         if price <= 0 or price > 100000:
             continue
         expired = '过期' in chunk[:250]
+        ymd = NEW_YMD_RE.search(chunk[:900])
         dm = NEW_DATE_RE.search(chunk[:900])
-        if dm:
+        if ymd and ymd.group(1) != _CUR_Y2:
+            # footer shows full YY-MM-DD only for older-year deals -> stale
+            expired = True
+            date = ymd.group(2) + '-' + ymd.group(3)
+        elif dm:
             date = dm.group(1)
         elif NEW_TIME_RE.search(chunk[:900]):
             date = mtime  # posted today at scrape time
