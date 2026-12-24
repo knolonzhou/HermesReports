@@ -21,6 +21,9 @@
 - [Q94. 讲讲 refresh()：Spring 容器启动的 12 步主流程里，Bean 到底是在哪一步被创建的？](#q94)（📅2026-12-11 ⭐5）
 - [Q95. @EnableAsync / @EnableCaching 是怎么"生效"的？手写一个 @EnableXxx 需要哪几种零件？](#q95)（📅2026-12-11 ⭐4）
 - [Q96. @Async 的生产级用法：默认线程池有什么坑？异常去哪了？ThreadLocal 上下文怎么跨线程传？](#q96)（📅2026-12-11 ⭐4）
+- [Q133. @Value 和 @ConfigurationProperties 到底差在哪？属性优先级链、宽松绑定和底层 Binder 一次讲透（实测）](#q133)（📅2026-12-25 ⭐4）
+- [Q134. Spring AOP 的拦截器链是怎么执行成"洋葱"的？ReflectiveMethodInvocation 递归 proceed() 讲透（实测）](#q134)（📅2026-12-25 ⭐5）
+- [Q135. @ConditionalOnMissingBean 凭什么"用户定义了就让步"？DeferredImportSelector 延迟注册时序 + ConditionEvaluationReport 实测](#q135)（📅2026-12-25 ⭐5）
 
 ### JVM（内存模型/GC/类加载/JIT）
 - [Q16. 对象一定分配在堆上吗？讲讲逃逸分析、标量替换和 TLAB](#q16)（📅2026-10-28 ⭐4）
