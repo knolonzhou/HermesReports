@@ -14,7 +14,7 @@ HDD_KW = re.compile(r'(机械硬盘|机械|HDD|酷鱼|酷狼|酷鹰|蓝盘|紫�
 # portable / accessory — not internal SATA drives
 EXCLUDE_KW = re.compile(r'(硬盘盒|移动硬盘|便携|PSSD|U盘|优盘|type-?c|Type-?C|USB3\.0|USB 3\.0|usb3|扩展坞|内存条|散热器|支架|数据线|易驱线|光驱位|硬盘座|底座|扩展|NAS整机|服务器整机|My\s*Passport|Elements|新翼系列)', re.I)
 SATA_HINT = re.compile(r'(SATA|sata|Sata|2\.5英寸|2\.5寸|3\.5英寸|3\.5寸|串口)')
-CAP_RE = re.compile(r'(\d+(?:\.\d+)?)\s*TB|(\d{2,5})\s*GB|(\d{2,5})\s*G(?![BHz])|(?<!\d)(\d)\s*T(?![Bb\w])', re.I)
+CAP_RE = re.compile(r'(\d+(?:\.\d+)?)\s*TB|(\d{2,5})\s*GB|(\d{2,5})\s*G(?![BHz])|(?<!\d)(\d{1,2})\s*T(?![Bb0-9a-zA-Z])', re.I)
 
 
 def capacities_in(text):
@@ -29,7 +29,7 @@ def capacities_in(text):
             v = int(m.group(4)) * 1000
         else:
             continue
-        if 60 <= v <= 24000:
+        if 60 <= v <= 30000:
             caps.add(v)
     return sorted(caps)
 
@@ -50,7 +50,8 @@ def classify(d):
         return None, None, False
     if cat == 'SSD' and not sata and not nvme:
         # no interface info at all — keep only if query context was SATA-ish
-        if not re.search(r'(SATA|sata|2\.5)', d.get('query', '') or ''):
+        ctx = (d.get('queries') or d.get('query') or '')
+        if not re.search(r'(SATA|sata|2\.5)', ctx):
             return None, None, False
     # capacity from TITLE only (desc has variant noise)
     caps = capacities_in(t)

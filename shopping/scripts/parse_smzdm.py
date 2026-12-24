@@ -51,7 +51,7 @@ def extract_capacity(text):
                 caps.append(v)
         elif m.group(3):
             caps.append(int(m.group(3)) * 1000)
-    caps = [c for c in caps if 60 <= c <= 24000]
+    caps = [c for c in caps if 60 <= c <= 30000]
     if not caps:
         return None, False
     uniq = sorted(set(caps))
@@ -60,8 +60,9 @@ def extract_capacity(text):
 
 NEW_ANCHOR_RE = re.compile(r'\[([^\]]{6,200})\]\((?:https?:)?//www\.smzdm\.com/p/(\d+)/\)')
 NEW_PRICE_RE = re.compile(r'¥\s*([0-9][0-9,\.]*)')
-# YY-MM-DD footer date = deal from a previous year (smzdm shows MM-DD only for current year)
-NEW_YMD_RE = re.compile(r'(?<![\d-])(\d{2})-(\d{2})-(\d{2})(?![\d-])')
+# footer date right after the mall link: "[京东](https://www.smzdm.com/mall/jd/) 24-12-23"
+# smzdm prints full YY-MM-DD only for deals from previous years -> stale/expired
+NEW_FOOTER_RE = re.compile(r'mall/[^)]*\)\s*(?:(\d{2})-)?(\d{2}-\d{2})(?![\d-])')
 NEW_DATE_RE = re.compile(r'(?<![\d-])(\d{2}-\d{2})(?![\d-])')
 NEW_TIME_RE = re.compile(r'(?<![\d:])(\d{2}:\d{2})(?!\d)')
 _CUR_Y2 = time.strftime('%y')
@@ -89,18 +90,20 @@ def parse_file_v2(txt, mtime, query):
         if price <= 0 or price > 100000:
             continue
         expired = '过期' in chunk[:250]
-        ymd = NEW_YMD_RE.search(chunk[:900])
-        dm = NEW_DATE_RE.search(chunk[:900])
-        if ymd and ymd.group(1) != _CUR_Y2:
-            # footer shows full YY-MM-DD only for older-year deals -> stale
-            expired = True
-            date = ymd.group(2) + '-' + ymd.group(3)
-        elif dm:
-            date = dm.group(1)
-        elif NEW_TIME_RE.search(chunk[:900]):
-            date = mtime  # posted today at scrape time
+        fm = NEW_FOOTER_RE.search(chunk[:900])
+        if fm:
+            date = fm.group(2)
+            if fm.group(1) and fm.group(1) != _CUR_Y2:
+                # full YY-MM-DD footer only appears for previous-year deals -> stale
+                expired = True
         else:
-            date = None
+            dm = NEW_DATE_RE.search(chunk[:900])
+            if dm:
+                date = dm.group(1)
+            elif NEW_TIME_RE.search(chunk[:900]):
+                date = mtime  # posted today at scrape time
+            else:
+                date = None
         platform = find_platform(chunk)
         tm = TAG_RE.search(chunk[:500])
         cap, ambiguous = extract_capacity(title + ' ' + chunk[:800])
@@ -169,6 +172,7 @@ def all_deals(raw_dir=None):
         base = os.environ.get('SATA_RAW_DIR', '/root/.hermes/workspace/sata_scrape')
         raw_dir = base if base.endswith('raw') else os.path.join(base, 'raw')
     deals = {}
+    queries = {}
     for fn in sorted(os.listdir(raw_dir)):
         if not fn.endswith('.md'):
             continue
@@ -178,6 +182,7 @@ def all_deals(raw_dir=None):
         try:
             for d in parse_file(p):
                 key = d['id']
+                queries.setdefault(key, set()).add(d.get('query') or '')
                 old = deals.get(key)
                 if old is None:
                     deals[key] = d
@@ -196,6 +201,7 @@ def all_deals(raw_dir=None):
     out = []
     for d in deals.values():
         d['price_per_gb'] = round(d['price'] / d['capacity_gb'], 3) if d['capacity_gb'] else None
+        d['queries'] = ' '.join(q for q in queries.get(d['id'], set()) if q)
         out.append(d)
     return out
 
