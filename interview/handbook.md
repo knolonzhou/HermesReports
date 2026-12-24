@@ -8625,3 +8625,104 @@ flowchart LR
 2. **"为什么 @ConfigurationProperties 不支持 SpEL？这是缺陷吗？"**——是**刻意设计**。属性文件应该是"纯数据"，如果允许 SpEL，配置就变成可执行代码：①无法在启动前静态分析/校验（spring-configuration-metadata 就没法生成准确的类型信息）；②有注入风险（配置中心下发的值可执行任意表达式）；③破坏 Binder 的确定性——绑定发生在 Bean 生命周期极早期，SpEL 求值可能依赖还没创建好的 Bean，产生时序问题。真要动态逻辑，用 @Bean 方法里手动调 `Binder.bind()` 或注入 Environment 自己算。
 
 ---
+
+<a id="q134"></a>
+### Q134. Spring AOP 的拦截器链是怎么执行成"洋葱"的？ReflectiveMethodInvocation 递归 proceed() 讲透：@Order 决定谁在外层、异常怎么穿回来、内层不调 proceed 会发生什么（实测）（🏷Spring 📅2026-12-25 ⭐难度5）
+
+**「考察点」** 是否理解代理调用**不是 for 循环依次执行 advice**，而是 `MethodInvocation.proceed()` 的**递归自调用**；能否由此推出 @Order 语义、环绕通知不调 proceed 的后果、异常传播路径这三个衍生结论。
+
+**「参考答案」**
+
+**基础答案：** Spring AOP 把所有匹配的 Advisor 转成 `MethodInterceptor` 列表（`chain`），然后创建 `ReflectiveMethodInvocation`，它的核心代码就十几行：
+
+```java
+// ReflectiveMethodInvocation#proceed() 的本质（简化）
+public Object proceed() throws Throwable {
+    if (currentInterceptorIndex == interceptors.size() - 1) {
+        return invokeJoinpoint();               // 链走完了 -> 反射调目标方法
+    }
+    Object interceptor = interceptors.get(++currentInterceptorIndex);
+    return ((MethodInterceptor) interceptor).invoke(this);  // 把自己传给下一个拦截器
+}
+```
+
+每个拦截器拿到的参数是 **this（同一个 invocation 对象）**，它调用 `invocation.proceed()` 就会推进到链上的**下一个**拦截器；下一个又 proceed……直到链尾触发 `invokeJoinpoint()` 真正执行目标方法。返回时沿调用栈**原路弹回**——这就是洋葱模型：**外层的前置逻辑最先执行、后置逻辑最后执行；内层被完整包在外层的 try 块里**。
+
+**深入原理：**
+
+**① @Order 越小越靠外。** 链在 `ProxyFactory#getInterceptorsAndDynamicInterceptionAdvice` 里按 Advisor 顺序构建，顺序由 `OrderComparator` 决定（`@Order(1)` 排在 `@Order(2)` 前面 = 外层）。实测两个 @Around 切面（Tx 是 @Order(1)，Log 是 @Order(2)）的完整轨迹：
+
+```text
+调用 placeOrder("A"):
+    [TxAspect] BEGIN  -> placeOrder      ← Order(1) 先进
+      [LogAspect] enter                  ← Order(2) 在内层
+      [LogAspect] leave
+    [TxAspect] COMMIT                    ← 最后弹出
+返回值: order-A
+```
+
+这解释了 @Transactional 的经典设计：**事务切面必须在最外层**（Spring 里 `BeanFactoryTransactionAttributeSourceAdvisor` 的 order 是 `Ordered.LOWEST_PRECEDENCE`，但你自定义切面若也想要"在事务内执行"，order 必须比它大/靠内）。反过来，如果日志切面在事务外层，它记录的耗时会包含 commit 时间。
+
+**② 异常是"栈弹回"，不是"链传递"。** 内层抛出的异常沿 Java 调用栈向外传播，每穿过一个拦截器，该拦截器的 catch/finally 就有机会处理。实测内层 `fail()` 抛 `IllegalStateException("boom")`：
+
+```text
+    [TxAspect] BEGIN  -> fail
+      [LogAspect] enter
+      [LogAspect] leave          ← finally 块，异常也会执行
+    [TxAspect] ROLLBACK (boom)   ← 外层 catch 到内层异常，回滚后再 throw
+捕获到: java.lang.IllegalStateException: boom
+```
+
+这就是"@Transactional 凭什么能感知业务异常并回滚"的机制答案：事务拦截器包在最外层，`proceed()` 的调用点外面套着 try-catch，异常弹回来时对照 rollbackFor 规则决定 commit 还是 rollback，然后**把异常原样 rethrow**（调用方看到的还是业务异常）。
+
+**③ proceed() 不是义务，是选择。** 拦截器拿到 invocation 后**不调 proceed()，目标方法和后续整条内链都不会执行**，直接返回拦截器自己的值——这是缓存切面（命中直接返回）、限流切面（拒绝时抛异常）的实现基础。实测用 `ProxyFactory` 手动构建代理验证了最底层形态：
+
+```java
+MethodInterceptor mi = inv -> {
+    System.out.println("拦截 " + inv.getMethod().getName());
+    return inv.proceed();   // 注释掉这行，目标方法就"消失"了
+};
+pf.addAdvice(mi);
+// 输出: invocation 类型=org.springframework.aop.framework.ReflectiveMethodInvocation
+```
+
+注意 `MethodInterceptor` 是 **AOP Alliance（org.aopalliance）** 的标准接口，不是 Spring 自己的——Spring AOP、Guice、JBoss Interceptor 共享这套规范；`MethodInvocation` 同时是 `MethodInterceptor`（有 invoke 方法）和 `JoinPoint`（有 proceed），所以拦截器能把自己再往下传，形成递归。
+
+**④ 同类内部调用失效的机制级解释（Q20 的深化）。** 整条链的入口在**代理对象的方法体**里（JDK proxy 的 InvocationHandler / CGLIB 的 MethodInterceptor）。`this.innerCall()` 是普通 Java 方法调用，**根本不经过代理对象**，链无从启动。实测：
+
+```text
+outerCall 开始（假设它被代理拦截）
+innerCall 执行了，但没有任何拦截日志 => 绕过了代理
+```
+
+顺带一个实测彩蛋：第一版 demo 的切点写成 `execution(* demo..*(..))`，把 **@Configuration 类自己**也切了——因为配置类被 CGLIB 代理，切面拦截了 @Bean 工厂方法 `txAspect()`，方法体内 Spring 又通过 BeanFactory 取切面实例来执行 advice，形成"创建 txAspect → 拦截 txAspect() → 又要 txAspect 实例"的自举死循环，直接抛 `BeanCurrentlyInCreationException`。把切点收窄到 `execution(* demo.Q134.OrderService+.*(..))` 后正常。**教训：宽切点会切到 Spring 基础设施自己的代理（配置类 CGLIB 代理、@Async 代理），生产事故常源于此。**
+
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant P as 代理对象
+    participant I as ReflectiveMethodInvocation
+    participant T1 as TxInterceptor @Order(1)
+    participant T2 as LogInterceptor @Order(2)
+    participant TG as 目标对象
+    C->>P: placeOrder("A")
+    P->>I: new Invocation(chain, index=-1)
+    I->>T1: invoke(this)
+    T1->>I: proceed()  [index -1→0→1]
+    I->>T2: invoke(this)
+    T2->>I: proceed()
+    I->>TG: invokeJoinpoint() 反射调用
+    TG-->>T2: return "order-A"
+    Note over T2: finally: leave
+    T2-->>T1: return
+    Note over T1: COMMIT
+    T1-->>C: "order-A"
+    Note over C,TG: 异常时：TG throw → T2 finally → T1 catch(ROLLBACK)+rethrow → Caller
+```
+
+**追问陷阱：**
+
+1. **"两个 @Around 切面 order 相同会怎样？@Before/@After 和 @Around 混合时顺序谁定？"**——order 相同时先后是**未定义行为**（取决于 bean 注册顺序，实测同一 JVM 稳定但升级 Spring 可能变），生产代码不要依赖它。混合通知的排序：Spring 按 (order, 通知类型) 排——同一个切面内 @Around 包 @Before 包 @After（环绕最外层）；**不同切面之间先比 order，order 相同则顺序不确定**。追问"事务切面和 @Async 切面同在一个方法上怎么排？"——两者都通过 Advisor 注册，@Async 的 `AsyncAnnotationBeanPostProcessor` 默认 order 是 `Ordered.LOWEST_PRECEDENCE`，事务也是 LOWEST_PRECEDENCE，同 order 时链序取决于 BPP 注册顺序——**不要假设"事务一定在异步里面"**，跨线程后事务上下文本来就传不过去（TransactionSynchronizationManager 是 ThreadLocal），@Async 方法上的 @Transactional 是新事务而非加入原事务。
+2. **"JDK 代理和 CGLIB 代理构建的链是同一条吗？差别在哪一层？"**——链完全相同（都是 `AdvisedSupport#getInterceptorsAndDynamicInterceptionAdvice` 产出、`ReflectiveMethodInvocation` 驱动），差别只在**链的入口**：JDK 代理在 `JdkDynamicAopProxy#invoke`（InvocationHandler）里创建 invocation；CGLIB 在 `DynamicAdvisedInterceptor#intercept` 里创建（实测输出的 invocation 类名 `CglibAopProxy$CglibMethodInvocation` 就是它的子类，额外处理了 equals/hashCode 和 protected 方法）。由此可推出两个经典结论：①JDK 代理只拦**接口方法**，目标类没实现接口的方法永远拦不到；②CGLIB 靠子类覆写，**final 方法/final 类无法代理**（覆写不了），private 方法同理（子类看不见）。
+
+---
