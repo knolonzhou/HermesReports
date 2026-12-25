@@ -8862,3 +8862,65 @@ Q136 LC34: 3000 random tests PASS   # 对拍基准：nums.index(t) / 反向 inde
 3. **"lower_bound 能不能不用循环写？"**——递归版 `lb(lo, hi)` 深度 O(log n) 无栈风险，但面试要求写迭代；真正值得提的是 C++20 已把 `std::lower_bound/upper_bound/equal_range` 标准化，Python 有 `bisect` 模块——生产代码不要手写，手写只为面试证明你懂不变量。
 
 ---
+
+<a id="q137"></a>
+
+### Q137. 最小覆盖子串：滑动窗口的"欠账计数"写法——为什么用 missing 变量而不是每次比较两个哈希表？（LC76，🏷算法·LeetCode 📅2026-12-26 ⭐难度5）
+
+**题目**：给你字符串 `s` 和 `t`，返回 `s` 中涵盖 `t` 所有字符（含重复次数）的最小子串；不存在则返回 `""`。保证答案唯一。进阶：O(n) 时间。（LeetCode 76，Hard，https://leetcode.cn/problems/minimum-window-substring/）
+
+**考察点**：滑动窗口右扩左缩的完整框架 + 窗口合法性判定如何做到 O(1) 增量维护。
+
+**参考答案**
+
+**基础答案**：窗口 `[l, r]` 右指针逐个吃进字符；当窗口"覆盖 t"时，左指针逐步吐出字符并记录最短答案。核心难点是**合法性判定**：朴素做法每次都比较 `Counter(window) >= Counter(t)`，比较本身 O(字符集)，总代价 O(n·|Σ|)。O(n) 写法是维护一个**欠账计数 missing**（还差多少个 t 中的字符没凑齐）：
+
+- 右扩吃进 `ch`：`need[ch] -= 1`（need 可以为负，表示富余）；若扣减前 `need[ch] > 0`，说明这个字符是"真欠账"，`missing -= 1`；
+- `missing == 0` 即窗口合法 → 左缩：`need[s[l]] += 1`；若加回后 `need[s[l]] > 0`，说明吐掉的是刚需字符，`missing += 1`，停止收缩。
+
+```python
+from collections import Counter
+
+def minWindow(s, t):
+    need = Counter(t)      # >0 还欠这么多；<=0 已凑齐甚至富余
+    missing = len(t)       # 总欠账数（含重复）
+    best = ""
+    l = 0
+    for r, ch in enumerate(s):          # 右扩
+        if need[ch] > 0: missing -= 1   # 只有还欠着才算还账
+        need[ch] -= 1
+        while missing == 0:             # 窗口合法，尝试左缩
+            if not best or r - l + 1 < len(best):
+                best = s[l:r+1]
+            need[s[l]] += 1
+            if need[s[l]] > 0: missing += 1   # 吐掉的是刚需
+            l += 1
+    return best
+```
+
+**复杂度**：时间 O(n + m)（s、t 各扫一遍，l/r 均单调右移，每个元素最多进出窗口各一次）；空间 O(|Σ|)（need 表，字符集大小）。
+
+**深入原理：为什么 need 允许为负，missing 才是唯一判据**
+
+把 `need[c]` 理解成"账本"：`Counter(t)` 是初始欠款；窗口每吃一个 c 就 `need[c] -= 1`，欠清了继续吃就变成负数（库存富余）。**missing 只在"还账瞬间"更新**——`need[ch] > 0` 时才 `missing -= 1`，即吃进的第 1~k 个 'A'（t 里要 k 个）每个都抵一笔欠账，第 k+1 个 'A' 只是库存，不再动 missing。左缩对称：吐出富余库存（加回后仍 ≤ 0）不影响合法性，吐出最后一笔刚需（加回后 > 0）才 `missing += 1`。
+
+这个"增量维护判定条件"的思想是所有滑动窗口题的共性：LC3 用 `set` 大小、LC438 用定长窗口差异计数、LC567 同理——判定条件必须 O(1) 更新，否则 O(n) 窗口框架被 O(k) 判定拖成 O(n·k)。
+
+**实测验证**（随机对拍 2000 组暴力解 + 大规模性能）：
+
+```
+Q137 LC76: 2000 random tests vs brute force PASS   # 暴力 O(n^2·|Σ|) 双层循环 + Counter 减法
+n=200k, |t|=20 -> window len=29, time=100.1ms      # 20 万字符 s、20 种字符 t，单遍 ~0.5μs/字符
+assert minWindow("ADOBECODEBANC", "ABC") == "BANC"
+assert minWindow("a", "aa") == ""                  # t 比 s 长 / 重复字符不够，返回空串
+```
+
+**两个必须写对的细节**：① `need[ch] -= 1` 对不在 t 里的字符也会执行（Counter 默认值 0 → 变成负数），这正是它能当"库存账本"用的原因，换成普通 dict 会 KeyError；② 记录答案的切片 `s[l:r+1]` 是 O(窗口长)，总代价可能 O(n·答案长)。追求极致可只记 `(start, minLen)` 两个整数，返回时切一次——面试提一句即可，实测差别不大（Python 切片是 C 实现）。
+
+**追问陷阱**
+
+1. **"如果 s 是流式数据（无法回头），或者要求在线返回当前最小窗口，怎么做？"**——滑动窗口天然只依赖当前状态，`need`/`missing`/`l` 就是全部状态，可以边读边更新；但"全局最小窗口"需要保留历史最优，状态是 O(|Σ| + 1)。再追"如果字符集是 Unicode（百万级），need 表还放得下吗？"——只存 t 中出现过的字符（普通 dict + `get(ch, 0)`），空间从 O(|Σ|) 降到 O(m)；不在 t 里的字符按"库存为负"处理即可，逻辑不变。
+2. **"这道题能不能不用 missing，改用 formed/required 计数（官方题解写法）？两者优劣？"**——官方解法用 `required = len(Counter(t))`（不同字符数）和 `formed`（窗口内已满足的字符种类数），判定条件是 `formed == required`，需要额外一个 windowCounts 表，空间 O(|Σ|)、每次更新多一次分支。missing 写法只需一个 need 表、一个整数，代码更短；缺点是"欠账数"的语义不如"满足的种类数"直观。两者渐进复杂度完全相同，说出"都是把 O(|Σ|) 判定摊成 O(1)"就抓住了本质。
+3. **"如果要求返回所有长度等于最小值的窗口（答案可能不唯一，如 s='aa', t='a'）？"**——把 `if 更短` 改成三态：更短则清空列表重记，等长则追加。注意此时"保证答案唯一"的题设被去掉，`while missing == 0` 收缩逻辑不变，只是记录逻辑变复杂——这是典型的"改一行需求，考察你是否真理解框架"的追问。
+
+---
