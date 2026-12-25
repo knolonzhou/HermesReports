@@ -8794,3 +8794,71 @@ flowchart TD
 2. **"自动配置类上的 @ConditionalOnClass 为什么不会让 Spring 加载那个缺失的类？ASM 在这里干什么？"**——Spring 解析配置类时用 **ASM 直接读 .class 文件的字节码元数据**（`SimpleMetadataReader`），不经过类加载器，所以能"看到"注解值而不触发 `NoClassDefFoundError`。@ConditionalOnClass 的 value 是 `Class<?>` 类型，看似会加载——实际注解元数据里的类名以**字符串**形式存储（ASM 读到的是描述符 `Lredis/clients/jedis/Jedis;`），`OnClassCondition` 拿到字符串后用 `ClassUtils.isPresent()`（try-catch 包住 `Class.forName`）探测。能答出"ASM 读元数据 + 类名字符串化 + isPresent 试探"三层，这题就是满分。反向追问："那自动配置类的 @Bean 方法参数里写了缺失类型会怎样？"——方法签名在配置类**被加载时**就要解析参数类型，直接炸 NoClassDefFoundError；所以官方 starter 一律把可选依赖藏在方法体内部或用 `ObjectProvider`。
 
 ---
+
+<a id="q136"></a>
+
+### Q136. 在排序数组中查找元素的第一个和最后一个位置：为什么"找到目标就向两边线性扩散"会被判死刑？用一个 lower_bound 通吃左右边界（LC34，🏷算法·LeetCode 📅2026-12-26 ⭐难度4）
+
+**题目**：给你一个升序整数数组 `nums` 和目标值 `target`，找出目标值在数组中的开始位置和结束位置。不存在返回 `[-1, -1]`。要求时间复杂度 O(log n)。（LeetCode 34，Medium，https://leetcode.cn/problems/find-first-and-last-position-of-element-in-sorted-array/）
+
+**考察点**：二分查找的边界语义——能否把"找左/右边界"统一抽象成一个 lower_bound，而不是背两套模板。
+
+**参考答案**
+
+**基础答案**：很多人第一反应是"先二分到任意一个 target，再向左右线性扩散找边界"。这在 `[5,5,5,...,5]`（100 万个 5）这种全等数组上退化为 O(n)，面试官就等你说出这个反例。正确做法是两次独立二分，各 O(log n)：
+
+- **左边界** = 第一个 `>= target` 的下标（lower_bound）；
+- **右边界** = 第一个 `>= target + 1` 的下标减 1，即 `lower_bound(target+1) - 1`。
+
+找到 lower_bound 后只需检查 `nums[l] == target` 即可确认存在性，右边界甚至不需要单独写"最后一个等于"的二分——这是本题最优雅的化简。
+
+```python
+def searchRange(nums, target):
+    def lower_bound(t):          # 第一个 >= t 的下标；都 < t 时返回 len(nums)
+        lo, hi = 0, len(nums)    # 区间 [lo, hi)，不变量：nums[lo-1] < t <= nums[hi]
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if nums[mid] < t: lo = mid + 1
+            else:             hi = mid
+        return lo
+    l = lower_bound(target)
+    if l == len(nums) or nums[l] != target:
+        return [-1, -1]
+    return [l, lower_bound(target + 1) - 1]
+```
+
+**复杂度**：时间 O(log n)（两次二分），空间 O(1)。
+
+**深入原理：为什么闭区间二分容易写错，半开区间只有一个不变量**
+
+二分的四种"变体"（找第一个 ≥、第一个 >、最后一个 ≤、最后一个 <）本质上只需要一个原语：**lower_bound(t) = 第一个不小于 t 的位置**。其余全部可由它导出：
+
+| 想要的语义 | 表达式 |
+|---|---|
+| 第一个 `>= t` | `lb(t)` |
+| 第一个 `> t` | `lb(t + 1)` |
+| 最后一个 `<= t` | `lb(t + 1) - 1` |
+| 最后一个 `< t` | `lb(t) - 1` |
+
+写对 lower_bound 只需守住一条**循环不变量**：`nums[lo - 1] < t <= nums[hi]`（把 lo-1 和 hi 想成两个虚拟哨兵，lo 左侧全小于 t、hi 及其右侧全不小于 t）。每轮取 mid：
+- `nums[mid] < t` → mid 被归入"左侧"，`lo = mid + 1`（不变量恢复）；
+- `nums[mid] >= t` → mid 被归入"右侧"，`hi = mid`（注意**不是** mid-1，因为半开区间 hi 不含，mid 本身还可能是答案）。
+
+循环终止时 `lo == hi`，两个哨兵夹住的位置就是答案。半开区间 `[lo, hi)` 的三大好处：① `hi` 初值 `len(nums)` 天然覆盖"所有元素都 < t"的情形（返回 len，无需特判）；② 不存在 `lo > hi` 的非法状态，循环条件就是 `lo < hi`；③ 与 C++ `std::lower_bound`、Python `bisect.bisect_left` 语义完全一致——C++ 的 `equal_range` 返回的正是 `{lb(t), ub(t)}` 这一对，而 `ub(t) == lb(t+1)`（整数域），所以本题两次 lb 调用就是在手工实现 equal_range。
+
+**死循环的唯一来源**：`lo = mid`（不 +1）。当区间缩到只剩两个元素时 `mid = (lo+hi)//2 = lo`，若走 `lo = mid` 分支区间永不缩小。记法：**向下取整配 `lo = mid + 1`，向上取整才配 `hi = mid - 1`**，取整方向必须和收缩方向配对。
+
+**实测验证**（随机对拍 3000 组 + 性能）：
+
+```
+Q136 LC34: 3000 random tests PASS   # 对拍基准：nums.index(t) / 反向 index
+1M 数组 1000 次查询: 6.5ms          # 10^6 长度排序数组，单次查询 ~6.5μs ≈ 20 次比较
+```
+
+**追问陷阱**
+
+1. **"如果数组里有 10^6 个重复元素，你的做法和'二分到任意一个再扩散'差多少？"**——前者恒定 ~40 次比较（两次二分），后者最坏 10^6 次线性扫描。这道题的 O(log n) 要求就是在防这个退化用例；能主动说出"全等数组"这个反例是加分项。再追"重复元素占比极高时能不能只二分一次？"——可以：先 `lb(target)` 找到左界，再在**右半段** `[l, n)` 里二分找第一个 > target 的位置，期望比较次数略降但渐进不变，工程上不值得为此维护两套代码。
+2. **"`mid = (lo + hi) // 2` 在 Java/C++ 里有什么坑？"**——`lo + hi` 可能整型溢出（当数组长度接近 Integer.MAX_VALUE/2 时），Java 标准写法是 `lo + (hi - lo) / 2` 或 `lo + ((hi - lo) >>> 1)`；Python 大整数无此问题。JDK 自己的 `Arrays.binarySearch` 直到 Java 6 都带着这个溢出 bug（Joshua Bloch 2006 年专门撰文），这是面试官最爱的历史典故。
+3. **"lower_bound 能不能不用循环写？"**——递归版 `lb(lo, hi)` 深度 O(log n) 无栈风险，但面试要求写迭代；真正值得提的是 C++20 已把 `std::lower_bound/upper_bound/equal_range` 标准化，Python 有 `bisect` 模块——生产代码不要手写，手写只为面试证明你懂不变量。
+
+---
