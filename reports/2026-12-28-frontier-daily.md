@@ -63,7 +63,7 @@
 
 **美国法案：下载"高风险" AI 模型要先验身份**。Biometric Update 报道的联邦法案草案要求对某些能力等级以上的开源模型下载强制身份核验（identity checks）。若通过，等于给开源 AI 加了"实名购买"门槛——Hugging Face 式的匿名下载时代可能终结。HN 132 分，评论区炸锅：一方认为是防生物武器/网络攻击模型扩散的必要闸门，另一方指出技术上不可行（权重可镜像转发）且会扼杀美国自己的开源生态。[来源](https://www.biometricupdate.com/202612/us-bill-would-require-identity-checks-to-download-certain-ai-models) · [HN](https://news.ycombinator.com/item?id=51068225)
 
-**日本年度新词是「ぎゅられる」（gyurareru）——"被 AI 抢了工作"**。由"ぎゅ"（AI 替代的拟声缩写）+「られる」（被动语态后缀）合成，指"因 AI 而失去工作/机会"。nippon.com 报道的年度词评选结果（HN 319 分、196 条评论）是社会情绪的温度计：AI 焦虑已经从英语圈科技辩论扩散成东亚大众日常语言。2026 年英语圈科技裁员新闻里"AI 替代"早已是高频词，如今日本把它铸成了年度新词——说明"被 AI 化"的焦虑已经从行业内部扩散为大众日常语言。[来源](https://www.nippon.com/en/articles/-/58275) · [HN](https://news.ycombinator.com/item?id=51072023)
+**日本年度新词是「ぎゅられる」（gyurareru）——"被 AI 抢了工作"**。由"奇点"（singularity，AI 全面超越人类的理论时间点，日语シンギュラリティ）第二音节的"ギュ"+被动语态后缀「られる」合成，指"被 AI 比下去/取代"。这是日本词典出版社三省堂（Sanseidō）评选的 2026 年度新词，nippon.com 报道（HN 319 分、196 条评论）是社会情绪的温度计：AI 焦虑已经从英语圈科技辩论扩散成东亚大众日常语言。2026 年英语圈科技裁员新闻里"AI 替代"早已是高频词，如今日本把它铸成了年度新词——说明"被 AI 化"的焦虑已经从行业内部扩散为大众日常语言。[来源](https://www.nippon.com/en/articles/-/58275) · [HN](https://news.ycombinator.com/item?id=51072023)
 
 **Epoch AI：英伟达 AI 芯片已吃掉全球 EUV 光刻产能的 6–9%**。EUV（极紫外光刻，制造 7nm 以下先进芯片的唯一设备，全球只有荷兰 ASML 能造）的总产能是硬约束。Epoch 测算英伟达 AI 芯片占全球 EUV 产能份额从 2023 年的约 1% 升至 2026 年的 **6–9%**——相当于全球最先进晶圆厂每开工 12–16 片晶圆就有 1 片最终进了英伟达的 GPU。这个数字是"AI 军备竞赛挤压其他芯片需求"（手机、汽车 MCU 等）的最直观证据，HN 92 分。[来源](https://epoch.ai/data-insights/nvidia-euv-capacity-share) · [HN](https://news.ycombinator.com/item?id=51073598)
 
@@ -87,7 +87,7 @@
 
 **实验怎么做的（三层递进，一层比一层控制严格）**：
 1. **基准审计**：把 SWE-bench Multilingual、Multi-SWE-bench、SWE-PolyBench 三个公开基准（agent 解真实 GitHub issue 的考试题库）里 10 种语言的数据修正错标、按难度校准后对比——**TypeScript 比纯 JavaScript 低 2–6 个百分点**（新模型上某基准差 8–10 分）；唯一两种语言样本都够的仓库 Material UI 里两者打平。
-2. **插件对照**：同样 25 个 JS/TS 任务，用 Claude Code（Opus 5.5）分别**带与不带** Anthropic 官方的 typescript-lsp 插件（把 TypeScript 语言服务器的类型报错实时喂给 agent）。结果：不带插件 TS 通过率 92%，**带插件掉到 77%**，只比 JS 的 75% 略高。
+2. **插件对照**：同样 25 个 JS/TS 任务，用 Claude Code（Opus 5.5）分别**带与不带** Anthropic 官方的 typescript-lsp 插件（把 TypeScript 语言服务器的类型报错实时喂给 agent）。结果：不带插件 TS 通过率 92%，**接上插件+强制编辑工具的 hook 后掉到 77%**（仅装插件是 85%），只比 JS 的 75% 略高。
 3. **同仓库终局对照**：首席工程师 Dementyev 用 4 个模型在**同一个代码库**（37signals 的 Fizzy）上做同 4 个需求，分别用纯 Ruby、带 RBS+Steep 类型注解的 Ruby、带 Sorbet 类型注解的 Ruby。结论一句话："**解题率纹丝不动，账单动了**：类型工具吃掉 agent 20%（Sorbet）到 28%（RBS）的时间。而且当检查器报错时，agent 大多只想让报错消失。……每个失败任务都栽在逻辑或设计上——那正是类型检查器看不见的 bug。"
 
 ![Evil Martians 研究题图：类型错误只占 coding agent 不到 1% 的时间](assets/2026-12-28/evil-martians-types.jpg)
@@ -161,7 +161,7 @@ flowchart LR
         S -- "直接读写" --> M
     end
     G["分层 feature flag<br/>每迁移一块就灰度放量"] -.控制.-> R
-    O["旧 Java 实现"] -.当"真值裁判"对比输出.-> R
+    O["旧 Java 实现"] -.当「真值裁判」对比输出.-> R
 ```
 
 *怎么读这张图：核心是中间那块"堆外共享内存"——Java 和 Rust 不再互相翻译数据，而是共读同一块内存，这是省内存省 CPU 的关键设计。虚线是迁移方法论：flag 控灰度、旧实现当裁判。*
