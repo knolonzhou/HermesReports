@@ -163,6 +163,9 @@
 - [Q124. 为什么 LLM 推理要"PD 分离"？roofline 算力利用率账 + KV 传输账（DistServe 7.4x/12.6x）](#q124)（📅2026-12-22 ⭐5）
 - [Q125. DeepSeek-V3 的"aux-loss-free"负载均衡凭什么成立？256-expert 路由模拟实测 bias 反向补偿](#q125)（📅2026-12-22 ⭐5）
 - [Q126. MLA 凭什么把 KV Cache 压到 MHA 的 1.76%？"up-projection 吸收"恒等式 einsum 对拍实测](#q126)（📅2026-12-22 ⭐5）
+- [Q145. MCP 的 sampling、elicitation、roots 是什么？为什么说 MCP 不只是"工具调用的标准化"？](#q145)（📅2026-12-29 ⭐4）
+- [Q146. 为什么 LLM 数不清 "strawberry" 里有几个 r？BPE 分词机制：merge 规则、token 与字符错位、中英文成本差（含迷你 BPE + tiktoken 实测）](#q146)（📅2026-12-29 ⭐4）
+- [Q147. DPO 凭什么"砍掉奖励模型"？从 KL 约束 RL 闭式解推导 DPO 损失：β、隐式奖励与梯度动态（含 float64 梯度对拍实测）](#q147)（📅2026-12-29 ⭐5）
 
 
 ---
