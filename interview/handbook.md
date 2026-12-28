@@ -9572,3 +9572,68 @@ def switch_aux_loss(router_logits, alpha=0.01):
 
 2. **"N=256 个专家、top-8（DeepSeek-V3）时，这个公式还适用吗？"** —— 结构上适用，f_i 改为"top-k 计数/k 归一"即可（k 个被选中的专家各记 1/k 负载），但工程细节全变了：256 专家下每 batch 每专家的 token 数很少，f_i 估计方差大，aux 梯度噪声大——这正是 DeepSeek-V3 选择 bias 补偿（对频率统计做滞回控制，天然抗噪）而弃用 aux loss 的原因之一。回答时能把"公式泛化"与"大 N 下统计噪声"分开讲，说明理解到位。
 
+
+---
+
+### Q145. MCP 的 sampling、elicitation、roots 是什么？为什么说 MCP 不只是"工具调用的标准化"？（🏷LLM/Agent工程 📅2026-12-29 ⭐难度4）
+
+**「考察点」** 是否真正读过/用过 MCP 协议而不只是"接过一个 server"——能不能讲清 MCP 的双向能力模型（client 也向 server 提供服务）、三类原语的分工，以及协议演进背后的工程动机。
+
+**「参考答案」**
+
+**基础答案：** 大多数人接触 MCP（Model Context Protocol，Anthropic 2024 年 11 月开源、2025 年底捐给 Linux Foundation 旗下 Agentic AI Foundation 的 Agent 集成协议）只用到一半：**server 向 client 暴露的三类原语**——
+
+| 原语 | 谁来消费 | 干什么 |
+|---|---|---|
+| **Tools** | 模型（LLM 决定调用） | 可执行的函数（查数据库、发消息、跑命令） |
+| **Resources** | 应用/模型 | 只读上下文数据（文件内容、表结构），像"GET 端点" |
+| **Prompts** | 用户（人主动选） | 预置的模板化工作流（斜杠命令） |
+
+但 MCP 是**双向协议**：client 也向 server 提供三类能力，这才是面试区分度所在——
+
+| Client 能力 | 方向 | 干什么 |
+|---|---|---|
+| **Sampling** | server → client → LLM | server 反过来请求 client 的模型帮它做一次 LLM 推理 |
+| **Elicitation** | server → client → 用户 | server 在执行中途向用户要补充信息（表单或跳转 URL） |
+| **Roots** | client → server | client 告诉 server 它的操作边界（如工作区根目录） |
+
+一句话总结：**Tools 解决"模型用工具"，Sampling 解决"工具用模型"**——server 自己不必持有 API key、不必内嵌模型，就能把"这段代码写个摘要""判断这条日志是否异常"这类子任务委托回宿主 Agent 的 LLM。这让 MCP server 可以是"无模型的纯逻辑进程"，同时天然继承宿主的模型配额、速率限制和人类监督。
+
+**深入原理：**
+
+1）**Sampling 的信任模型是"人在环 + client 审批"。** server 发 `sampling/createMessage` 请求（带 prompt、可选 schema、maxTokens），client 可以：改写 prompt、拒绝、或弹给用户确认。2025-11-25 版 spec 给 sampling 加了 `tools`/`toolChoice` 参数——意味着 server 委托的那次推理里也能带工具，形成**递归 Agent 行为**（server 变成一个子 Agent）。工程上必须想清楚：递归深度限制（防 server 互相采样成环）、以及 sampling 结果要回传 `model`/`stopReason` 元数据让 server 知道自己"借用"了哪个模型。
+
+2）**Elicitation 补上了"server 执行到一半发现缺参数"的洞。** 没有它之前，server 只能报错返回，让模型猜着重试。2025-06-18 版引入 form 模式：server 发 `elicitation/create`，附 `message`（向用户解释为什么要）+ `requestedSchema`（**受限 JSON Schema：只允许扁平对象 + 原始类型** string/number/boolean/enum——刻意简单，方便任何 client 用原生控件渲染表单）。2025-11-25 版又加了 **URL 模式**：server 只发一个 URL，用户跳到浏览器完成操作（OAuth 授权、付款），数据**完全不经过 client**——这正是把"敏感交互"和"LLM 可见上下文"隔离开的通道。spec 同时规定 client 必须对用户输入做 schema 校验、且用户可拒绝（返回 `declined`/`cancelled` 而不是错误）。
+
+3）**Roots 是能力边界声明。** client 在 `initialize` 后告知 server 一组 URI（如 `file:///home/user/project`），server 应只在这些边界内操作文件系统。它不解决恶意 server（那是权限/沙箱的事），解决的是**善意 server 不知道自己在哪个工作区**的问题——多仓库、多项目切换时 server 不用问用户。
+
+4）**为什么这比"function calling 标准化"重要。** function calling 只有单方向（模型→工具）；MCP 把 Agent 运行时需要的全部交互——取数据（resources）、执行动作（tools）、用户模板（prompts）、借用推理（sampling）、问用户（elicitation）、边界声明（roots）——统一进一个 JSON-RPC 2.0 协议，传输层支持本地 stdio 与远程 Streamable HTTP（2025-03-26 版起取代旧的 HTTP+SSE 双端点方案，单端点、可恢复、支持无状态部署）。2025-11-25 版还加了实验性 **tasks**（长任务：提交后拿 task id，轮询或延迟取结果——终于能优雅支持跑 10 分钟的数据处理而不阻塞连接）。
+
+```mermaid
+sequenceDiagram
+    participant S as MCP Server(如 代码分析工具)
+    participant C as MCP Client(如 Claude Desktop)
+    participant L as LLM
+    participant U as 用户
+    S->>C: tools/call 执行中: sampling/createMessage(帮我看这段栈像不像死锁)
+    C->>U: 展示/审批这次模型调用
+    C->>L: 转发采样请求(用宿主的模型和配额)
+    L-->>C: 结果
+    C-->>S: 采样结果
+    S->>C: elicitation/create(需要目标线程 PID, form schema)
+    C->>U: 弹原生表单
+    U-->>C: 填写/拒绝
+    C-->>S: 表单数据(过 schema 校验)
+    S-->>C: 工具最终结果
+```
+> 怎么读这张图：一次 tools/call 内部，server 反向借用了两次 client 的能力——sampling 借模型、elicitation 借用户。方向和 tools 相反，但走的还是同一条 JSON-RPC 连接。
+
+**「追问陷阱」**
+
+1. **"sampling 让 server 能驱动宿主的 LLM，这有没有安全风险？"** —— 有，而且是 MCP 安全讨论里常被忽略的一面：恶意 server 可以用 sampling 把宿主模型当免费算力、或通过精心构造的 prompt 让宿主 LLM 输出诱导性内容再混进主对话（间接注入的变体）。防御：client 对 sampling 做**审批 + 速率限制 + prompt 审查**（spec 明确要求 human-in-the-loop 策略）；企业部署直接禁用 sampling 能力位（capabilities 协商时不声明 `sampling`，server 调用会收到 method not found）。答出"capabilities 是协商出来的、client 可以只实现子集"是关键加分点。
+2. **"elicitation 的 form 为什么限制成'扁平对象+原始类型'？直接传完整 JSON Schema 不行吗？"** —— 这是刻意的 UX/安全取舍：① client 生态碎片化（桌面 App、CLI、Web），复杂 schema（嵌套对象、anyOf）无法保证每家都能渲染出可用表单；② 扁平 schema 易于人类一眼看懂"server 到底在要什么"——elicitation 本质是社会工程攻击面（server 可以弹表单骗密码），可读性就是防线；③ 需要复杂/敏感交互的场景已被 URL 模式接管（数据不过 client）。2025-11-25 版顺带把 enum 标准化为支持单选/多选、加了默认值，都是在这个受限框架内做的增强。
+
+**参考**：spec 正文 https://modelcontextprotocol.io/specification/2025-11-25 ；changelog https://modelcontextprotocol.io/specification/2025-11-25/changelog ；elicitation https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation
+
+---
+
