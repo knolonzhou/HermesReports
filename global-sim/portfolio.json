@@ -2,7 +2,7 @@
  "name": "全球配置组合",
  "start_date": "2026-11-01",
  "initial_capital": 20000.0,
- "cash": 16309.087261438823,
+ "cash": 17181.08726143882,
  "holdings": [
   {
    "code": "159920",
@@ -14,7 +14,7 @@
   {
    "code": "513180",
    "name": "恒生科技ETF华夏",
-   "shares": 5400,
+   "shares": 3400,
    "avg_cost": 0.45448148148148143,
    "bought_at": "2026-11-01"
   },
@@ -488,7 +488,17 @@
    "price": 7.348,
    "amount": 51.44,
    "realized_pnl": -1.61
+  },
+  {
+   "date": "2026-12-28",
+   "action": "SELL",
+   "code": "513180",
+   "name": "恒生科技ETF华夏",
+   "shares": 2000,
+   "price": 0.436,
+   "amount": 872.0,
+   "realized_pnl": -36.96
   }
  ],
- "updated_at": "2026-12-28T11:22:47"
+ "updated_at": "2026-12-28T13:58:29"
 }
