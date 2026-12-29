@@ -50,7 +50,9 @@
 - [Q127. invokevirtual 凭什么"快得像直接调用"？内联缓存单态/双态/多态：实测 25ms vs 266ms 差 10 倍](#q127)（📅2026-12-23 ⭐5）
 - [Q128. 进程无声消失只剩 SIGSEGV：hs_err_pid.log 六段解剖法；OOM 为什么反而不是崩溃（实测）](#q128)（📅2026-12-23 ⭐4）
 - [Q129. -Xmx256m 的进程 RSS 却更大？NMT 实测拆账：reserved/committed/RSS 三口径与容器 limit 公式](#q129)（📅2026-12-23 ⭐4）
-
+- [Q148. K8s limit 384MB 时 JVM 堆怎么算？容器感知全链路：cgroup 文件 → ergonomics → 小容器堆比例 50% 之谜（真 cgroup 实测）](#q148)（📅2026-12-30 ⭐5）
+- [Q149. "CodeCache is full. Compiler has been disabled."：CodeCache 结构、sweeper、静默降级 8 倍性能悬崖（真机打满实测）](#q149)（📅2026-12-30 ⭐5）
+- [Q150. NPE 没堆栈没 message 是日志框架吃了吗？OmitStackTraceInFastThrow：第 1090 次之后 JIT 偷工减料抛异常（实测 145 倍成本）](#q150)（📅2026-12-30 ⭐4）
 
 ### 并发（JMM/锁/AQS/虚拟线程/线程池）
 - [Q37. ThreadPoolExecutor 提交任务时为什么是"先核心线程 → 再入队 → 再扩到 max"？这个顺序合理吗？](#q37)（📅2026-11-05 ⭐4）
