@@ -9937,3 +9937,59 @@ graph TD
 **参考**：JDK-8150161（Segmented Code Cache）；`-Xlog:codecache` 实测输出；本机 JDK 17.0.21 全部数据真机复现。
 
 ---
+
+<a id="q150"></a>
+### Q150. 线上日志里的 NullPointerException 没有堆栈、message 也是空的——是日志框架吃了吗？讲讲 OmitStackTraceInFastThrow：JIT 如何"偷工减料"抛异常，以及第 1090 次之后到底发生了什么（含实测）（🏷JVM 📅2026-12-30 ⭐难度4）
+
+**「考察点」** 是否见过"空堆栈异常"这个经典线上谜题并知道根因是 JIT 的 FastThrow 优化；能否讲清异常构造中"填充栈轨迹"的成本、JVM 判定条件（同一位置反复抛同类内置异常）、以及排查时怎么临时关掉它拿到完整堆栈。
+
+**「参考答案」**
+
+**基础答案**：不是日志框架的问题，是 HotSpot 的 `-XX:+OmitStackTraceInFastThrow`（**默认开启**）：当同一处代码**反复抛出**同类型的**内置异常**（NullPointerException、ArithmeticException、ArrayIndexOutOfBoundsException、ArrayStoreException、ClassCastException 等由 JVM 字节码指令隐式抛出的异常），JIT 会将其替换为一个**预分配的、不带堆栈的单例异常对象**。此后每次抛出直接复用该对象——省掉了最贵的 `fillInStackTrace()`（需要遍历整个调用栈生成 StackTraceElement 数组）。代价：日志里只有一行光秃秃的 `java.lang.NullPointerException`，没有 message、没有堆栈，定位全靠猜。
+
+**实测**（本机 JDK 17，`a/b` 且 b=0 触发 ArithmeticException，500 万次）：
+
+```text
+=== 默认（OmitStackTraceInFastThrow=true）===
+total=5000000, firstEmptyAt=1090, emptyCount=4953854, elapsed=494 ms
+message=null, stackTrace.length=0
+java.lang.ArithmeticException          ← printStackTrace 只打出这一行！
+
+=== -XX:-OmitStackTraceInFastThrow ===
+total=5000000, firstEmptyAt=-1, emptyCount=0, elapsed=71752 ms
+message=/ by zero, stackTrace.length=2
+java.lang.ArithmeticException: / by zero
+	at FastThrow.div(FastThrow.java:2)
+	at FastThrow.main(FastThrow.java:15)
+```
+
+三个关键数字：① **第 1090 次**开始堆栈被省略——不是立刻生效，前一千次左右走的是解释器/低层编译（有完整栈），C2 把这个热点方法编译后才启用预分配路径，这个"编译阈值+profiling"过程解释了为什么**服务刚启动时异常有堆栈、跑热了之后反而没了**（重启大法能临时拿到堆栈的原因也在这）；② 500 万次抛出 494ms vs 71752ms，**145 倍**——填充栈轨迹贵得离谱（每次都要走一遍栈遍历+对象数组分配），这优化对高频异常路径是真金白银；③ message 也丢了：预分配的单例是启动时用空 message 构造的。
+
+**深入原理①——为什么 JVM 内置异常才有此待遇**。`throw new MyException()` 是显式 new + athrow，每次都是新对象，JIT 不能替你省（省了就是语义错误——业务代码可能 `catch (MyException e)` 后比较引用或改字段）。而 `idiv` 除零、`getfield` 空引用这类异常是**指令的隐式行为**，JVM 规范只要求"抛出正确类型"，堆栈是"尽力而为"的诊断信息——HotSpot 抓住了这个自由度。实现上：C2 编译时若发现某条会抛异常的指令在 profiling 中**反复触发**（同一 bytecode index、同一异常类型），就把抛出处替换为加载一个全局预分配实例（每种异常类型一个，存在 JVM 的 `Universe` 里，叫 "preallocated exception"）。
+
+**深入原理②——`fillInStackTrace()` 为什么这么贵**。`Throwable` 构造时调用 native 的 `fillInStackTrace()`：遍历当前线程**完整 Java 栈**，为每一帧生成 `StackTraceElement`（类名/方法名/文件名/行号，涉及常量池与 LineNumberTable 解析），存进 `backtrace` 数组；首次调用 `getStackTrace()` 时再把 backtrace 物化成对象数组。栈深 50 帧的异常，一次填充就是几十次符号解析+数组分配——高频抛出时这比业务逻辑本身还贵。实测 145 倍差距的主体就在这。
+
+**深入原理③——排查手册**。
+1. 日志出现无堆栈的内置异常 → 确认是 FastThrow：往前翻日志，**服务启动后最初几次抛出是有完整堆栈的**（编译前），直接定位到第一现场；
+2. 翻不到就重启一个实例带 `-XX:-OmitStackTraceInFastThrow`（性能代价可接受，因为只在排查期），或用 Arthas `watch` 直接看抛出点（Q109）；
+3. 治本：**高频异常本身就是 bug**——FastThrow 只是把"每秒几万次异常"的病灶以空堆栈形式暴露出来。用异常做流程控制（比如 parse 失败走 catch）的代码在热点后会既丢堆栈又吃性能，该改成前置校验/Optional。
+
+**深入原理④——JDK 14+ 的 Helpful NullPointerExceptions 与此的关系**。`-XX:+ShowCodeDetailsInExceptionMessages`（JDK 15+ 默认开）会给 NPE 生成精确到变量级的 message（`Cannot invoke "String.length()" because "user.name" is null`）。但注意两者独立：Helpful NPE 的 message 是**抛出时**构造的，FastThrow 命中后连 message 构造也跳过（复用的单例 message 为空）——所以**空堆栈 + 空 message 一起出现**正是 FastThrow 的指纹。若只有 NPE 有堆栈没 message，那是 JDK 14 之前的正常行为。
+
+```mermaid
+graph TD
+    A["字节码隐式抛异常<br/>(idiv除零/getfield空引用...)"] --> B{该 bci 已编译<br/>且 profiling 反复触发?}
+    B -- 否: 解释器/C1 --> C[new 完整异常<br/>fillInStackTrace 有栈有 message]
+    B -- 是: C2 FastThrow --> D[加载 Universe 预分配单例<br/>栈轨迹=空 message=空]
+    C --> E[日志: 完整堆栈 ← 启动初期能看到]
+    D --> F["日志: 光秃秃一行类名<br/>(跑热之后的样子)"]
+    D -.省掉.-> G[fillInStackTrace<br/>实测 145 倍成本]
+```
+
+**「追问陷阱」**
+1. **"关掉这个优化（-XX:-OmitStackTraceInFastThrow）上线有什么风险？"** —— 两个：① 高频异常路径 CPU 暴涨（本实测 145 倍，若线上每秒抛 1 万次异常，光填栈就能吃满一个核，可能把"慢"升级成"雪崩"）；② 每次填充都分配 StackTraceElement 数组，年轻代分配速率大涨、GC 变频。所以它是**排查期开关**，不是常开配置；长期方案是修掉高频异常本身。
+2. **"为什么 OOM（OutOfMemoryError）不在此列？"** —— FastThrow 覆盖的是**指令级隐式异常**（除零、越界、空引用、类型转换等），OOM 是分配路径抛的 Error，不走这套预分配；但 OOM 有类似现象的另一面：`OutOfMemoryError` 在堆真满时连构造异常对象的内存都没有，JVM 用启动时预留的 `out_of_memory_error` 单例兜底——所以 OOM 的堆栈有时也不完整，别混为一谈（那是预留单例，不是 FastThrow）。答出"覆盖范围是内置隐式异常清单"即可加分。
+
+**参考**：HotSpot `graphKit.cpp` 的 `builtin_throw()` 实现；JDK-8064969；本机 JDK 17.0.21 实测数据（firstEmptyAt=1090 / 145x）。
+
+---
