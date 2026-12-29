@@ -9861,3 +9861,79 @@ graph TD
 **参考**：HotSpot `src/hotspot/share/runtime/arguments.cpp`（`MinRAMPercentage`/`MaxRAMPercentage` ergonomics）；JDK-8146115（容器感知）；`-Xlog:os+container=trace` 实测输出。
 
 ---
+
+<a id="q149"></a>
+### Q149. "CodeCache is full. Compiler has been disabled." 这行警告意味着什么？把 CodeCache 结构、sweeper 清理、以及"编译被关后程序为什么不报错却突然变慢 10 倍"讲透（含真机打满实测）（🏷JVM 📅2026-12-30 ⭐难度5）
+
+**「考察点」** 是否知道 JIT 编译产物（nmethod）存在一块**大小有限、会被写满**的 native 堆外区域（CodeCache）；写满后 JVM 不崩溃、不抛异常，而是**静默关闭编译器**，程序退回解释执行导致性能断崖；能否用 `PrintCodeCache`/`jcmd Compiler.codecache` 观测，并解释 sweeper、分段 CodeCache、去优化震荡之间的关系。
+
+**「参考答案」**
+
+**基础答案**：CodeCache 是 JVM 存放**本地机器码**的堆外内存区，里面有三类东西：① JIT（C1/C2）编译出的 `nmethod`（热点方法的本地码）；② JVM 内部运行时例程（runtime stubs、adapter、异常处理桩等 blob）；③ 解释器入口。它**不是 Java 堆**，`-Xmx` 管不到它，由 `-XX:ReservedCodeCacheSize` 控制（JDK 9+ 分层编译默认 240MB）。一旦写满，HotSpot 的默认行为不是 OOM，而是打印 `CodeCache is full. Compiler has been disabled.`，**停止一切新的 JIT 编译**——已编译的方法还能跑，但新变热的方法只能留在解释执行，性能可能跌一个数量级，而且**没有任何 Java 异常**，极难定位。
+
+**深入原理①——真机把 CodeCache 打满**。本机 JDK 17，生成一个含 20000 个不同方法的类，反射反复调用逼 JIT 为每个方法编译 nmethod，把 CodeCache 压到最小档（`-XX:ReservedCodeCacheSize=2600K`，约等于 JVM 允许的下限）并关闭自动清理（`-XX:-UseCodeCacheFlushing`），实测输出（真实数据）：
+
+```text
+[80.593s][warning][codecache] CodeCache is full. Compiler has been disabled.
+[80.593s][warning][codecache] Try increasing the code cache size using -XX:ReservedCodeCacheSize=
+CodeCache: size=2600Kb used=2599Kb max_used=2599Kb free=0Kb
+ bounds [0x000074a419976000, 0x000074a419c00000, 0x000074a419c00000]
+ total_blobs=1546 nmethods=1210 adapters=250
+ compilation: disabled (not enough contiguous free space left)
+              stopped_count=0, restarted_count=0
+ full_count=1
+OpenJDK 64-Bit Server VM warning: C2 initialization failed. Shutting down all compilers
+OpenJDK 64-Bit Server VM warning: C1 initialization failed. Shutting down all compilers
+```
+
+关键读法：`free=0Kb`、`compilation: disabled`、`full_count=1`。注意 JVM 甚至因为 CodeCache 撑爆连带报 `C1/C2 initialization failed. Shutting down all compilers`——**编译器被彻底关掉**，之后所有方法永远解释执行。`total_blobs=1546` 里 nmethod 占 1210，adapters（反射/JNI 调用桩）占 250。
+
+**深入原理②——分段 CodeCache（SegmentedCodeCache，JDK 9+ 默认）**。240MB 的 CodeCache 被切成三个独立 CodeHeap，避免"大块非方法 blob 和碎片化 nmethod 互相挤占"：
+
+```text
+CodeHeap 'non-nmethods'        used= 1085 KB  max=  5692 KB   ← JVM 内部桩/adapter，不可清理
+CodeHeap 'profiled nmethods'   used=  420 KB  max=120032 KB   ← C1 带 profiling 的编译产物（tier 1-3）
+CodeHeap 'non-profiled nmethods' used= 141 KB  max=120036 KB   ← C2 全优化产物（tier 4）+ C1 simple
+```
+
+好处：non-nmethods 区不会被 nmethod 淹没（它满了 JVM 直接起不来）；profiled 与 non-profiled 分开，sweeper 清理时减少碎片。`-XX:-SegmentedCodeCache` 可退回单块（上面打满实验就关了它，让碎片化更快触发 full）。
+
+**深入原理③——sweeper（CodeCache 垃圾回收）**。CodeCache 不会无限涨，靠 **code sweeper** 周期扫描，回收"不再被引用的 nmethod"：① 已去优化（made not-entrant / zombie，见 Q35）的；② 对应方法已被卸载的类的；③ 长时间未执行的（`-XX:UseCodeCacheFlushing` 开启后，接近满时主动清理最冷的 nmethod 腾空间，避免直接 disable 编译）。所以上面实验必须 `-XX:-UseCodeCacheFlushing` 才能打满——**开着 flushing 时 JVM 会先努力清理而不是躺平**，这也是生产里"CodeCache 涨到 90% 又回落"的正常现象。观测命令：`jcmd <pid> Compiler.codecache` 或 `-XX:+PrintCodeCache`（退出时打印）或 JFR 的 `CodeCacheStatistics` 事件。
+
+**深入原理④——实测性能悬崖：8 倍**。同一个基准程序（阶段一：反射调用 20000 个方法 ×3000 轮填满 CodeCache；阶段二：直接调用 500 个热点方法 ×300 轮计时），两组对照（真实数据）：
+
+| 配置 | 阶段二耗时 | CodeCache 终态 |
+|---|---|---|
+| A：2600K + 关 flushing（打满） | **6345 ms** | `free=0Kb, compilation: disabled, full_count=1` |
+| B：48m 正常 | **794 ms** | used=38947KB（2 万个方法的 nmethod 真实体积 ≈ 38MB） |
+
+**8 倍差距**，且 A 组没有任何异常抛出、返回值完全一致（`s2=322311707072565` 两组相同）——这就是"静默降级"的可怕之处：功能全对、监控不报警（没有 Error）、只有 RT 曲线突然抬升。B 组还顺带回答了一个实用问题：**2 万个编译方法约占 38MB CodeCache**，平均每个 nmethod ~2KB，据此可以估算自己应用需要多大（一般微服务几千个热点方法，8~16MB 就够；默认 240MB 对绝大多数应用过剩，容器内存紧张时 `-XX:ReservedCodeCacheSize=64m` 是安全的省内存手段）。
+
+**什么场景会真打满 240MB？** ① 大量动态生成类且每个都被编译：Groovy/脚本引擎每次 eval 生成新类、反射 inflation（超过 15 次后生成 GeneratedMethodAccessor 类，见 Q109）、CGLIB/ByteBuddy 动态代理爆炸（缓存 key 设计失误，每个请求生成新代理类）；② **去优化-重编译震荡**（deopt storm）：profile 被污染 → C2 激进优化 → 触发去优化 → 重编译出更大的 nmethod，循环往复把 CodeCache 越填越满（NMT 里 Code 类目持续上涨就是这个信号，见 Q129）；③ 巨型单体应用 + 分层编译（每个方法最多有 C1 profiled、C1 simple、C2 三份 nmethod 同时存在）。
+
+```mermaid
+graph TD
+    A[方法变热] --> B[C1 编译 → profiled nmethod 入 CodeCache]
+    B --> C[更热 → C2 编译 → non-profiled nmethod]
+    C --> D{CodeCache 接近满?}
+    D -- 是且 flushing 开 --> E[sweeper 清理最冷/zombie nmethod]
+    E -->|腾出空间| A
+    D -- 是且清理不出连续空间 --> F["⚠️ CodeCache is full<br/>compilation: disabled"]
+    F --> G[新热点方法永远解释执行<br/>RT 上升 5~10 倍, 无异常无告警]
+    C -.profile 污染/假设失效.-> H[去优化 made not-entrant]
+    H -.-> A
+```
+
+**排查与预防清单**：
+- 观测：`jcmd <pid> Compiler.codecache`（实时三段用量）、`-XX:+PrintCodeCache`（退出时打印）、JFR `jdk.CodeCacheStatistics` 周期采样、监控 `full_count`/`stopped_count`（>0 即出过事）。
+- 日志埋 `-Xlog:codecache=warning`：CodeCache 满的警告只会打一次，错过就没了。
+- 预防：动态类生成必须有缓存上限；`-XX:ReservedCodeCacheSize` 按应用规模显式设定而不是不管；怀疑 deopt 震荡时开 `-XX:+PrintCompilation -XX:+TraceDeoptimization` 看同一方法是否反复出现。
+- 补救：已 disabled 的进程无法恢复编译（sweeper 腾出空间后 `restarted_count` 才会计数，但 flushing 关闭或碎片化严重时无解），只能重启 + 调整参数。
+
+**「追问陷阱」**
+1. **"CodeCache 满了为什么不直接 OOM？"** —— 设计哲学：编译是**优化**不是**正确性**，没了 JIT 程序仍能跑（解释器兜底），所以 JVM 选择降级而非崩溃。代价是静默——这也是为什么这题是高级工程师分水岭：只知道调 `-Xmx` 的人永远不会想到查 CodeCache。顺带：`ReservedCodeCacheSize` 设得过小 JVM 会直接拒绝启动（实测 2m 报 `Invalid ReservedCodeCacheSize: Must be at least InitialCodeCacheSize=2496K`）。
+2. **"JDK 8 和 JDK 9+ 的 CodeCache 有什么区别？"** —— JDK 8 单块、默认 240MB（开分层编译时）；JDK 9 引入 SegmentedCodeCache 三段式（JDK-8150161），non-nmethods 单独隔离防止被挤占导致 JVM 无法启动；另外 JDK 9+ 的 `UseCodeCacheFlushing` 默认开启且更激进（早期 JDK 8 版本有 flushing 把还在用的 nmethod 误清的 bug）。答出"分段隔离 + flushing 默认开"即可。
+
+**参考**：JDK-8150161（Segmented Code Cache）；`-Xlog:codecache` 实测输出；本机 JDK 17.0.21 全部数据真机复现。
+
+---
