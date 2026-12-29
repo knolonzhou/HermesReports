@@ -9784,3 +9784,80 @@ flowchart LR
 
 ---
 
+
+<a id="q148"></a>
+### Q148. K8s 里 limit 设了 384MB，JVM 堆怎么算的？把"容器感知"从 cgroup 文件读到 -Xmx ergonomics 整条链路讲透（含真 cgroup 实测：小容器堆比例竟是 50%）（🏷JVM 📅2026-12-30 ⭐难度5）
+
+**「考察点」** 是否知道 JDK 8u191+/JDK 10+ 的容器感知（Container Awareness）机制到底读了哪些文件、`MaxRAMPercentage` 的真实语义（以及那个名字骗人的 `MinRAMPercentage`），能否解释"小容器堆比例反而更大"的反直觉现象，并给出生产环境的正确姿势。
+
+**「参考答案」**
+
+**基础答案**：现代 JVM 启动时若检测到自己在容器里（`-XX:+UseContainerSupport`，JDK 10+ 默认开），会去读 cgroup 的限额文件，用 `min(宿主机物理内存, cgroup memory.max, cgroup cpu 配额折算)` 作为"可用资源"来做 ergonomics 决策。堆大小的默认算法是：**可用内存 × MaxRAMPercentage（默认 25%）**，夹在合理上下界之间。所以容器里不设 `-Xmx`，堆并不是"limit 的全部"，默认只有 1/4。CPU 同理：`cpu.max` 配额（quota/period）会被折算成 `Runtime.availableProcessors()`，影响 GC 线程数、ForkJoinPool 并行度、JIT 编译线程数。
+
+**深入原理①——JVM 到底读了哪些文件（cgroup v2）**。用 `-Xlog:os+container=trace` 可以看到完整链路：
+
+```text
+[0.001s][trace][os,container] OSContainer::init: Initializing Container Support
+[0.001s][trace][os,container] Raw value for CPU quota is: 50000
+[0.001s][trace][os,container] CPU Quota is: 50000
+[0.001s][trace][os,container] CPU Period is: 100000
+[0.001s][trace][os,container] CPU Quota count based on quota/period: 1
+[0.001s][trace][os,container] Raw value for memory limit is: 402653184
+[0.001s][trace][os,container] Memory Limit is: 402653184
+```
+
+对应文件：cgroup v2 读 `/sys/fs/cgroup/cpu.max`（`"50000 100000"` = 0.5 核）和 `memory.max`（字节数）；cgroup v1 读 `cpu.cfs_quota_us`/`cpu.cfs_period_us`/`memory.limit_in_bytes`。定位自己在哪个 cgroup 靠 `/proc/self/cgroup`（v2 下形如 `0::/kubepods/...`，再拼到挂载点）。
+
+**深入原理②——实测：把 JDK 17 放进真 cgroup，堆比例不是恒定 25%**。本机（1.6GB 内存、2 核）上建子 cgroup `jvmtest`，写不同的 `memory.max`，用 `-XX:+PrintFlagsFinal` 读 ergonomics 结果：
+
+| memory.max | MaxHeapSize | 比例 |
+|---|---|---|
+| 64MB | 32MB | **50.0%** |
+| 128MB | 64MB | **50.0%** |
+| 192MB | 96MB | **50.0%** |
+| 256MB | 126MB | 49.2% |
+| 384MB | 126MB | 32.8% |
+| 512MB | 128MB | 25.0% |
+| 1024MB | 256MB | 25.0% |
+
+反直觉点：**容器越小，堆占比越大（50%），到 ~512MB 才降到 25%**。原因在 HotSpot `arguments.cpp` 的这段逻辑（真实源码）：
+
+```cpp
+julong reasonable_max = (julong)((phys_mem * MaxRAMPercentage) / 100);   // 25%
+const julong reasonable_min = (julong)((phys_mem * MinRAMPercentage) / 100); // 50%!
+if (reasonable_min < MaxHeapSize) {   // MaxHeapSize 是默认最小堆(~8MB)
+    reasonable_max = reasonable_min;  // 物理内存小 -> 直接用 50%
+} else {
+    reasonable_max = MAX2(reasonable_max, (julong)MaxHeapSize);
+}
+```
+
+`MinRAMPercentage`（默认 50）**不是"堆下限百分比"**，而是"**小内存机器上用于计算最大堆的百分比**"——名字骗人第一名。判断条件是"reasonable_min 是否小于默认最小堆"：256MB × 50% = 128MB > 8MB，所以 256MB 容器走 `reasonable_max = 126MB`（≈50%）路径；到 512MB 时 25% 与 50% 两条路径在 128MB 交汇。CPU 同理实测：`cpu.max = 50000 100000`（0.5 核）→ `availableProcessors() = 1`（向上取整，quota/period=0.5 → 1）；宿主 2 核无限制时是 2。
+
+**深入原理③——为什么"默认 25%"在容器里反而是对的**。堆外还有 Metaspace、线程栈、CodeCache、DirectByteBuffer、GC 结构（见 Q129 的 NMT 拆账）。若 `-Xmx` 顶满 limit，堆内 OOM 之前内核 OOM killer 先 SIGKILL（无 hs_err、无 Java 异常，exit 137，见 Q128）。所以：
+
+- **生产标准姿势**：显式设 `-XX:MaxRAMPercentage=60~75`（而非 `-Xmx` 写死），跟随 limit 弹性伸缩；或干脆 `-Xmx` 写死 + limit = Xmx × 1.4 留堆外余量。
+- CPU limit 过碎（如 0.5 核）会让 `availableProcessors()=1`，G1 的 `ParallelGCThreads`、C2 编译线程随之缩水——GC 停顿变长、预热变慢，"CPU limit 给少了导致 Full GC 变慢"是真实的线上事故模式。
+- JDK 8u191 之前没有容器感知，读的是宿主机 `/proc/meminfo`——128GB 宿主机上的 512MB 容器会按 128GB×25%=32GB 设堆，启动即被 OOMKill。老 JDK 8 服务迁 K8s 必查这一点（`java -version` 至少 8u191，或手动 `-Xmx`）。
+
+```mermaid
+graph TD
+    A[JVM 启动] --> B{UseContainerSupport?}
+    B -- 是 --> C[读 /proc/self/cgroup 定位]
+    C --> D[读 cgroup v2: memory.max + cpu.max<br/>或 v1: limit_in_bytes + cfs_quota_us]
+    D --> E["可用内存 = min(宿主物理内存, memory.max)"]
+    E --> F{"可用内存 × 50% < 默认最小堆?"}
+    F -- 是: 大内存机器 --> G[maxHeap = 可用内存 × MaxRAMPercentage 25%]
+    F -- 否: 小容器 --> H[maxHeap = 可用内存 × MinRAMPercentage 50%]
+    G --> I[夹在合理上下界 + 压缩指针约束内]
+    H --> I
+    D --> J["availableProcessors = ceil(quota/period)<br/>影响 GC/JIT/ForkJoinPool 线程数"]
+```
+
+**「追问陷阱」**
+1. **"你设了 `-XX:MaxRAMPercentage=75`，容器 2GB，堆就是 1.5GB 吗？不一定——为什么？"** —— 还有 `ErgoHeapSizeLimit`、压缩指针对堆的约束，以及**实际生效值会被夹在合理区间**。更重要：MaxRAMPercentage 只决定 `-Xmx` 缺省时的 ergonomics，如果你同时显式写了 `-Xmx`，百分比被完全忽略（`FLAG_IS_DEFAULT(MaxHeapSize)` 为 false 就不走这段逻辑）。面试时说出"显式 -Xmx 优先、百分比是缺省兜底"是关键分。
+2. **"容器 limit 是 memory.high（软限制）而不是 memory.max，JVM 读哪个？"** —— JDK 优先读 `memory.max`（硬限制）；`memory.high` 是节流阈值不是上限，JVM 的容器感知（截至 JDK 17）**不把 memory.high 当 MaxHeap 依据**。K8s 的 `requests`→cgroup 无直接文件、`limits`→`memory.max`，所以 JVM 看到的是 limits。这也提醒：用 `memory.high` 做弹性限流的部署，JVM 堆计算仍按 max（或宿主物理内存），可能超出 high 触发频繁 direct reclaim 卡顿——这是较新的坑（JDK 21+ 才开始讨论感知 memory.high）。
+
+**参考**：HotSpot `src/hotspot/share/runtime/arguments.cpp`（`MinRAMPercentage`/`MaxRAMPercentage` ergonomics）；JDK-8146115（容器感知）；`-Xlog:os+container=trace` 实测输出。
+
+---
