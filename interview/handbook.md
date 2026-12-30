@@ -70,6 +70,9 @@
 - [Q130. thread.interrupt() 为什么"杀不死"线程？协作式中断机制：标志位、InterruptedException 吞标志陷阱、哪些阻塞不响应中断（实测六类场景）](#q130)（📅2026-12-24 ⭐4）
 - [Q131. ObjectMonitor 到底长什么样？_cxq、_EntryList、_WaitSet 三条队列各关什么人——jcmd 实拍 jstack 四种监视器写法（实测）](#q131)（📅2026-12-24 ⭐5）
 - [Q132. java.util.Timer 早就该退休了：一个异常凭什么让整个定时器瘫痪？STPE 就没这问题吗？fixedRate vs fixedDelay 实测时间轴](#q132)（📅2026-12-24 ⭐4）
+- [Q151. 四个线程各写各的 long 为什么比单线程还慢？伪共享：从缓存行到 MESI 协议，@Contended 凭什么管用（4 倍实测）](#q151)（📅2026-12-31 ⭐5）
+- [Q152. ConcurrentLinkedQueue 没有锁凭什么不丢数据？Michael-Scott 两步入队：tail 滞后、墓碑出队（反射实拍）](#q152)（📅2026-12-31 ⭐5）
+- [Q153. LinkedBlockingQueue 双锁算法锁了什么？生产消费真并行、跨锁 signal 怎么做到（吞吐实测）](#q153)（📅2026-12-31 ⭐4）
 
 ### 算法·LeetCode 高频题
 - [Q4. 无重复字符的最长子串（LC3）](#q4)（📅2026-10-24 ⭐3）
@@ -9996,6 +9999,7 @@ graph TD
 
 ---
 
+<a id="q151"></a>
 ### Q151. 四个线程各写各的 long，互不相干，为什么加起来比单线程还慢？把"伪共享（False Sharing）"从 CPU 缓存行讲到 MESI 协议，再讲 @Contended 凭什么管用（含 4 倍实测）（🏷并发 📅2026-12-31 ⭐难度5）
 
 **「考察点」** 能不能从"多线程明明没有共享变量、没有锁"这种反直觉的性能塌陷，追到 CPU 缓存一致性协议（MESI）这一层；以及是否知道 Java 侧的对齐填充手段（手工 padding / `@Contended`）和 JDK 内部的真实用例（`LongAdder.Cell`、`ConcurrentHashMap`）。
@@ -10076,6 +10080,7 @@ sequenceDiagram
 
 2. **"你在项目里怎么发现伪共享问题？"** —— 别背概念，给排查路径：① 症状识别——多线程扩展性差（加核不加速甚至变慢）、profiler 显示热点在极简单的读写指令上、`perf c2c`（Linux cache-to-cache 工具）报 HITM（Hit Modified，典型的伪共享/真共享争用标记）；② 定位——看热点字段在类里的偏移量是否与其他被并发写的字段同处 64B 区间（JOL 的 `FieldLayout` 可以直接打印）；③ 验证——填充后重测。能报出 `perf c2c record/report` 和 JOL 两个工具名，面试官基本就信你真踩过。
 
+<a id="q152"></a>
 ### Q152. ConcurrentLinkedQueue 没有任何锁，凭什么多线程入队不丢数据？把 Michael-Scott 算法的"两步入队"讲透：为什么 tail 允许滞后、为什么 head 出队后不立即摘除？（含反射实拍内部状态）（🏷并发 📅2026-12-31 ⭐难度5）
 
 **「考察点」** 对无锁（lock-free）数据结构的理解深度：不是背"CAS"三个字，而是能讲清**多步更新如何在不加锁的情况下保证线性一致**——中间状态被别人看到怎么办、CAS 失败谁来帮忙修复（helping）、以及 JDK 实现为了吞吐量做了哪些"故意的不精确"（松弛一致性）。
@@ -10166,6 +10171,7 @@ CLQ 无锁不等于永远最快：本机只有 2 个核，无锁 CAS 的缓存�
 
 2. **"什么是 ABA？CLQ 里的 CAS 会不会踩中？"** —— ABA：线程 1 读到值 A，被挂起；线程 2 把 A→B→A；线程 1 恢复后 CAS(expected=A, new=C) 竟然成功，但它的前提假设（"没人动过"）已被破坏。链表栈里 ABA 是致命的（节点被复用会成环）。CLQ 巧妙地**绕开**了：它 CAS 的是 `next` 指针从 `null → newNode`，且每个元素都 `new Node`（不复用节点对象）、被消费的节点 item 置 null——`null→newNode` 这个方向上 ABA 无从构造（next 从 null 变走后不会再变回 null 指向"另一个 B"）。真要防通用 ABA 用 `AtomicStampedReference`（值+版本号）。能讲出"为什么 CLQ 不需要 stamp"比背 ABA 定义高一档。
 
+<a id="q153"></a>
 ### Q153. LinkedBlockingQueue 的"双锁算法"到底锁了什么？为什么生产和消费可以真正并行、而 ArrayBlockingQueue 不行？put 满了阻塞时，谁负责在"腾出空间"后叫醒它——signal 跨锁是怎么做到的？（含吞吐实测）（🏷并发 📅2026-12-31 ⭐难度4）
 
 **「考察点」** BlockingQueue 家族的内部实现差异：一把锁 vs 两把锁（two-lock queue，Lea 的经典论文算法）、Condition 与锁的绑定关系、以及"跨 Condition 唤醒"的正确性细节（为什么 notEmpty.signal 之前必须先拿住 takeLock、为什么要用 AtomicInteger 共享 count）。这题直接连着线程池：`ThreadPoolExecutor` 默认工作队列选型就考这个。
@@ -10197,8 +10203,10 @@ public void put(E e) throws InterruptedException {
     final ReentrantLock putLock = this.putLock;
     putLock.lockInterruptibly();               // ① 只拿 putLock
     try {
-        while (count.get() == c)               // ③ 满了 → 在 notFull 上等
+        while (count.get() == c) {             // ③ 满了 → 在 notFull 上等
             notFull.await();                   //    await 释放 putLock 并挂起
+            c = count.get();                   //    醒来必须重读 count(while不是if的原因)
+        }
         enqueue(node);                         // ④ 挂到 tail.next
         c = count.getAndIncrement();           // ⑤ CAS 递增共享 count, c=旧值
         if (c + 1 < capacity)
