@@ -156,6 +156,9 @@
 
 1. **foojay《一个线程拆分了什么？》：虚拟线程时代的心智模型校准**（12-30）。4 分钟短文讲透一个关键区别：两个 1 秒的 HTTP 请求，开两个线程 1 秒完成是**并行**（parallel，两个厨师同时炒菜）；用非阻塞方式在**一个线程**上 1 秒完成是**并发**（concurrent，一个厨师同时照看两锅炖菜）。拆分的不是"工作"而是"**等待**"——等待时任务是不占任何线程的"幽灵"（作者叫它 strand，也就是协程/虚拟线程/回调的本质）。最实用的推论：**虚拟线程死锁时 jstack 看起来 JVM 是空闲的**，`findDeadlockedThreads()` 也查不到——两个"幽灵"在互相等，传统线程工具全部失明，你需要按操作（而非线程）计时的 profiler。对写 Spring WebFlux / 虚拟线程代码的人是必读。[原文](https://foojay.io/today/what-does-one-thread-split/)
 
+![foojay《一个线程拆分了什么？》题图](assets/2026-12-31/foojay-thread-split.png)
+*图：foojay 这篇短文的题图——"拆分的是等待，不是工作"。来源：[foojay.io](https://foojay.io/today/what-does-one-thread-split/)*
+
 2. **Inside Java 播客 79 期："字符串模板很难"**（12-29）。官方播客详解为什么字符串模板（String Templates，Java 曾经预览过的"字符串里直接嵌变量和表达式"特性）在 JDK 23 被撤回重造：难点不在语法，在**类型安全与 API 设计的连锁反应**——模板处理器一旦能拿到任意表达式，就要面对注入、求值顺序、null 处理等一整套问题。配合本报跟踪的 JDK 28 动态：字符串模板仍在 Amber 项目（Java 语言演进项目）的重做清单上。[播客](https://inside.java/podcast/79/)
 
 3. **InfoQ：Agoda 用 RSQL 治理 URL 里的复杂过滤状态**（12-30）。旅游平台的实战：列表页过滤条件多到 URL 爆炸，用 RSQL（一种把查询条件序列化成字符串的标准语法，类似"URL 里的迷你 SQL"）统一前后端过滤状态。同周 InfoQ 还有《Streamhouse 的崛起》演讲（流式湖仓，把 Kafka 式流表和 Iceberg 式湖表合体）。[Agoda 文](https://www.infoq.com/news/2026/12/agoda-rsql-filter-state/) · [Streamhouse](https://www.infoq.com/presentations/apache-fluss-streamhouse-streaming-lakehouse/)
