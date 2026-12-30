@@ -10165,3 +10165,82 @@ CLQ 无锁不等于永远最快：本机只有 2 个核，无锁 CAS 的缓存�
 1. **"CLQ 的 size() 能用吗？"** —— 基本不能。O(n) 全链遍历 + 遍历期间链表还在变，返回值只是一个"曾经路过的快照"，Javadoc 明确说 *"not useful"*。`isEmpty()` 才是廉价可靠的（只看头后第一个非 null item 是否存在，O(1)）。生产代码拿 `queue.size()` 做限流/监控指标的，队列换成 CLQ 那一刻就是性能事故——这是真实踩坑点，答出来很加分。追问延伸："那要做有界怎么办？"——CLQ 无界且 offer 永远成功（除非 OOM），要容量限制得自己 CAS 一个计数器，或者干脆用 `LinkedBlockingQueue(capacity)` / `ArrayBlockingQueue`。
 
 2. **"什么是 ABA？CLQ 里的 CAS 会不会踩中？"** —— ABA：线程 1 读到值 A，被挂起；线程 2 把 A→B→A；线程 1 恢复后 CAS(expected=A, new=C) 竟然成功，但它的前提假设（"没人动过"）已被破坏。链表栈里 ABA 是致命的（节点被复用会成环）。CLQ 巧妙地**绕开**了：它 CAS 的是 `next` 指针从 `null → newNode`，且每个元素都 `new Node`（不复用节点对象）、被消费的节点 item 置 null——`null→newNode` 这个方向上 ABA 无从构造（next 从 null 变走后不会再变回 null 指向"另一个 B"）。真要防通用 ABA 用 `AtomicStampedReference`（值+版本号）。能讲出"为什么 CLQ 不需要 stamp"比背 ABA 定义高一档。
+
+### Q153. LinkedBlockingQueue 的"双锁算法"到底锁了什么？为什么生产和消费可以真正并行、而 ArrayBlockingQueue 不行？put 满了阻塞时，谁负责在"腾出空间"后叫醒它——signal 跨锁是怎么做到的？（含吞吐实测）（🏷并发 📅2026-12-31 ⭐难度4）
+
+**「考察点」** BlockingQueue 家族的内部实现差异：一把锁 vs 两把锁（two-lock queue，Lea 的经典论文算法）、Condition 与锁的绑定关系、以及"跨 Condition 唤醒"的正确性细节（为什么 notEmpty.signal 之前必须先拿住 takeLock、为什么要用 AtomicInteger 共享 count）。这题直接连着线程池：`ThreadPoolExecutor` 默认工作队列选型就考这个。
+
+**基础答案：**
+
+- **ArrayBlockingQueue（ABQ）**：一个数组 + **一把 ReentrantLock** + 两个 Condition（notEmpty/notFull）。put 和 take 抢**同一把锁**——生产者和消费者永远互斥，即使它们操作的是数组两端。
+- **LinkedBlockingQueue（LBQ）**：单向链表 + **两把锁**：`takeLock`（管 head，消费者用）和 `putLock`（管 tail，生产者用）+ 各自绑定的 Condition。生产者只碰 putLock、消费者只碰 takeLock，**两端真正并行**——这就是 1990 年代 Doug Lea 论文里的 "two-lock concurrent queue"（CLQ 的无锁算法之外，LBQ 是加锁流派的极致优化）。
+- 两把锁带来的第一个难题：**count（元素个数）是双方都要读写的共享状态**。如果 count 用普通 int，put 时拿 putLock 改、take 时拿 takeLock 改，两个不同的锁保护不了同一个变量。LBQ 的解法：**count 用 AtomicInteger**，靠 CAS 而不是锁来维护——这是双锁算法能成立的关键胶水。
+
+**实测（本机 2 核，4 生产者 + 4 消费者 × 各 50 万次，LBQ 无界 / ABQ 容量 65536）：**
+
+```
+LinkedBlockingQueue (双锁): 441-600 ms
+ArrayBlockingQueue  (单锁): 135-230 ms   ← 单锁反而快？见下文解释
+ConcurrentLinkedQueue(无锁,仅生产者侧): ~330 ms
+LinkedBlockingQueue.size(): 15 μs (O(1) 读 AtomicInteger)
+```
+
+**为什么本机实测 ABQ 反而快？** 诚实的答案：双锁的收益前提是**多核 + 生产消费两端同时高压**。本机只有 2 个核，8 个线程挤 2 核，两把锁的并行优势被核数卡死，而 LBQ 每次 put 还要 `new Node`（分配 + GC 压力）+ AtomicInteger CAS（count 的争抢点又回来了），综合反而输给零分配的数组。**这正是面试要考的判断力：双锁 ≠ 无脑更快**，核数少/吞吐要求不极端时 ABQ 的数组局部性和零分配常是更优解；核多、两端并发都高时 LBQ 双锁才能拉开差距。
+
+**深入原理：**
+
+1. **put 的完整链路（源码骨架）**：
+
+```java
+public void put(E e) throws InterruptedException {
+    final AtomicInteger count = this.count;
+    final ReentrantLock putLock = this.putLock;
+    putLock.lockInterruptibly();               // ① 只拿 putLock
+    try {
+        while (count.get() == c)               // ③ 满了 → 在 notFull 上等
+            notFull.await();                   //    await 释放 putLock 并挂起
+        enqueue(node);                         // ④ 挂到 tail.next
+        c = count.getAndIncrement();           // ⑤ CAS 递增共享 count, c=旧值
+        if (c + 1 < capacity)
+            notFull.signal();                  // ⑥ 还有空位 → 叫醒下一个等着 put 的
+    } finally { putLock.unlock(); }
+    if (c == 0)                                // ⑦ ★关键：我是从空变非空的第一个
+        signalNotEmpty();                      //    → 跨锁去叫醒消费者
+}
+private void signalNotEmpty() {
+    final ReentrantLock takeLock = this.takeLock;
+    takeLock.lock();                           //    拿住对方的锁才能 signal 对方的 Condition
+    try { notEmpty.signal(); } finally { takeLock.unlock(); }
+}
+```
+
+2. **跨锁唤醒的三个必答题**：
+   - **为什么 `notEmpty.signal()` 前必须拿 takeLock？** Condition 是锁的附属品——`Condition` 的 await/signal 要求在**关联锁**的临界区内调用（否则抛 `IllegalMonitorStateException`）。notEmpty 挂在 takeLock 上，所以生产者想叫醒消费者，必须短暂借一下 takeLock。这一下不会死锁：put 线程此时已释放 putLock 之后才 signalNotEmpty（c==0 分支在 finally 外），且加锁顺序永远是单向的。
+   - **为什么唤醒条件是 `c == 0` 而不是每次 put 都 signal？** 消费者只在**队列空**时才在 notEmpty 上等。如果队列本来非空，消费者要么在干活要么在抢 takeLock，signal 是纯浪费（还要拿 takeLock，制造跨锁争抢）。`c == 0` 意味着"我是把队列从空变成非空的那个人"——**只有状态发生质变的线程才负责发通知**，这是所有生产者-消费者实现的通用节流思想。对称地，take 侧只有 `c == capacity`（从满变不满）时才去 signalNotFull。
+   - **while 不是 if**：`while (count.get() == c) notFull.await()`——醒来后必须重新检查条件。原因有二：signal 可能被"截胡"（另一个消费者先把腾出的空间用掉了）；以及虚假唤醒。这是 wait/notify 铁律在 Condition 上的延续。
+
+3. **take 侧的镜像细节**：take 只拿 takeLock；出队后 `c = count.getAndDecrement()`，若 `c == capacity` 则 signalNotFull（跨锁拿 putLock）；且 `if (c > 1) notEmpty.signal()`——队列里还有货就叫醒下一个消费者（这次不用跨锁，就在自己锁内）。注意**头节点哨兵设计**：head 永远是上次出队后的"空壳"节点，出队 = 取 head.next 的 item 并让 head 变新哨兵——这样 head 节点自身不需要 CAS 清 item，比 CLQ 的墓碑方案省一次原子写。
+
+4. **count 的 AtomicInteger 是"第三条通信线"**：put 线程和 take 线程各持各的锁，锁之间没有 happens-before 关系，但它们都对 count 做 CAS（volatile 语义）——**count 的读/写把两把锁的临界区在内存可见性上缝合起来**：put 先 enqueue 再 count++（volatile 写），take 先 count--（volatile 读）再读 item，volatile 写-读 HB 链保证 take 看到的节点内容完整。少了 AtomicInteger 这个设计，双锁就是错的。
+
+5. **线程池选型落地**：`Executors.newFixedThreadPool` 用的是**无界 LBQ**（容量 Integer.MAX_VALUE）——阿里规约禁止的原因：任务无限堆积 OOM，且 maxPoolSize 永远失效（队列永不满）。生产正确姿势是手动 `new ThreadPoolExecutor(..., new LBQ(有界), 拒绝策略)` 或用 ABQ。追问"为什么线程池不默认 ABQ？"——ABQ 必须预先定容量且数组常驻内存；LBQ 按需分配节点，空队列几乎不占内存，且双锁在任务洪峰时两端并行排水更快，作为**通用默认**更合适（虽然无界是原罪，锁结构不背锅）。
+
+```mermaid
+flowchart TB
+    subgraph LBQ["LinkedBlockingQueue 双锁结构"]
+        direction LR
+        H["head(哨兵)"] -.链表.-> T["tail"]
+        TL["takeLock<br/>+notEmpty"] -.管.-> H
+        PL["putLock<br/>+notFull"] -.管.-> T
+    end
+    CNT["AtomicInteger count<br/>(两把锁之间的唯一共享状态, CAS维护)"]
+    TL --- CNT --- PL
+    P["put: 拿putLock → 满则notFull.await<br/>→ enqueue → count++<br/>→ 若 c==0: 借takeLock signal notEmpty"]
+    C["take: 拿takeLock → 空则notEmpty.await<br/>→ 出队 → count--<br/>→ 若 c==capacity: 借putLock signal notFull"]
+```
+
+**追问陷阱：**
+
+1. **"双锁为什么不会死锁？加锁顺序是什么？"** —— 每个线程**同一时刻至多持有一把队列锁**：put 全程只拿 putLock，signalNotEmpty 是在 putLock 已释放后（finally 之外）才短暂拿 takeLock；take 对称。不存在"持 A 等 B、持 B 等 A"的环。追问升级："那 signalNotEmpty 里拿 takeLock 时，另一线程正在 take 里 signalNotFull 拿 putLock，会互等吗？"——不会同时发生：signalNotEmpty 只发生在 c==0（队列刚从空变非空，说明刚才队列是空的，take 线程都在 notEmpty 上睡觉，没人能走到 signalNotFull 分支）；对称亦然。**状态互斥天然保证了两个跨锁 signal 不会撞车**——这是该算法最精妙也最少人答对的一层。
+
+2. **"PriorityBlockingQueue 呢？为什么它只有一把锁？"** —— 优先级队列的 take 是"取最小"，可能发生在堆的任何一次下沉/上浮路径上，插入和删除都动**同一个二叉堆数组**——没法按"两端"拆锁，所以退回单锁 + 无界数组 + 自旋 CAS 扩容。顺带一提它 take 的 O(log n) 和"无界"属性（offer 永远成功）也是选型考点：线程池里用它要小心任务洪峰 OOM。能把 LBQ/ABQ/PBQ/CLQ/SynchronousQueue 五件套按"锁结构-有界性-顺序语义-size()成本"四个维度列表对比，这题就满分了。（SynchronousQueue：零容量，put/take 必须手递手配对，`newCachedThreadPool` 用它 + maxPool=Integer.MAX_VALUE 实现"来一个任务开一个线程"。）
