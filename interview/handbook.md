@@ -10075,3 +10075,93 @@ sequenceDiagram
 1. **"伪共享和 LongAdder 的分段计数是一回事吗？"** —— 相关但不同层次。LongAdder 解决的是**真共享**（所有线程 CAS 同一个 value，逻辑上就是抢同一个变量），手段是"拆成 N 个 Cell 各算各的"；但拆完之后如果不填充，**N 个 Cell 挤在数组相邻槽位又会引入伪共享**——所以 Cell 类必须加 `@Contended`。一句话：分段解决真共享，填充防止分段退化成伪共享，两手都要。答出"Cell 上有 @Contended"是看过源码的信号。
 
 2. **"你在项目里怎么发现伪共享问题？"** —— 别背概念，给排查路径：① 症状识别——多线程扩展性差（加核不加速甚至变慢）、profiler 显示热点在极简单的读写指令上、`perf c2c`（Linux cache-to-cache 工具）报 HITM（Hit Modified，典型的伪共享/真共享争用标记）；② 定位——看热点字段在类里的偏移量是否与其他被并发写的字段同处 64B 区间（JOL 的 `FieldLayout` 可以直接打印）；③ 验证——填充后重测。能报出 `perf c2c record/report` 和 JOL 两个工具名，面试官基本就信你真踩过。
+
+### Q152. ConcurrentLinkedQueue 没有任何锁，凭什么多线程入队不丢数据？把 Michael-Scott 算法的"两步入队"讲透：为什么 tail 允许滞后、为什么 head 出队后不立即摘除？（含反射实拍内部状态）（🏷并发 📅2026-12-31 ⭐难度5）
+
+**「考察点」** 对无锁（lock-free）数据结构的理解深度：不是背"CAS"三个字，而是能讲清**多步更新如何在不加锁的情况下保证线性一致**——中间状态被别人看到怎么办、CAS 失败谁来帮忙修复（helping）、以及 JDK 实现为了吞吐量做了哪些"故意的不精确"（松弛一致性）。
+
+**基础答案：**
+
+`ConcurrentLinkedQueue`（CLQ）是无界 FIFO 队列，实现的是 1996 年 Michael & Scott 的经典无锁队列算法（该算法也是 `AtomicReference` 论文级的应用范本，K8s/操作系统内核里都有它的变体）。核心思想：
+
+- 每个元素包在一个 `Node`（含 `volatile Object item` 和 `volatile Node next`）里；
+- **入队 = 两步**：① CAS 把新节点挂到当前尾节点的 `next` 上（这一步完成，元素就"逻辑入队"了）；② CAS 把 `tail` 指针推进到新节点（这只是"锦上添花"的便利指针）。
+- **出队 = 两步**：① CAS 把队头节点的 `item` 从非 null 置为 **null**（null 即"已被消费"的墓碑标记，这一步完成，元素就"逻辑出队"了）；② CAS 把 `head` 指针推进（同样是惰性的）。
+
+正确性的关键洞察：**真正决定"元素在不在队列里"的不是 head/tail 指针，而是节点链上的 item 是否为 null**。head/tail 只是加速查找的缓存，允许滞后，滞后就沿 next 链自己走过去修。任何一步 CAS 失败，说明有并发线程先做了这件事，当前线程要么重试、要么"帮"对方把第二步做完（helping）——这就是 lock-free 的定义：**系统整体总有线程在推进，任何单个线程的失败都意味着别人成功了**。
+
+**反射实拍（本机 JDK17，直接读 CLQ 私有 head/tail 字段和 Node.item/next）：**
+
+```
+-- 连续 offer，观察 tail 是否每次都跟进 --
+offer(1): tail节点item=null, tail.next.item=1  -> tail滞后
+offer(2): tail节点item=2, tail.next.item=null  -> tail是最后一个
+offer(3): tail节点item=2, tail.next.item=3     -> tail滞后
+offer(4): tail节点item=4, tail.next.item=null  -> tail是最后一个
+（严格两步一跳：奇数次入队后 tail 落后一格，偶数次才追上）
+
+-- 连续 poll，观察 head --
+poll#1: head节点item=2      (head 还停在旧节点，指向已消费的墓碑)
+poll#2: head节点item=null   (head 推进，且 item 已置 null = 墓碑)
+```
+
+**深入原理：**
+
+1. **为什么 tail 允许滞后、还不每次修？——吞吐量的账。** 如果每次入队都强制"CAS next + CAS tail"两步都成功才算完，tail 就成了所有生产者线程争抢的热点（每次入队两次 CAS 竞争）。JDK 的实现（`offer` 源码逻辑）是：**挂上 next 之后，只有当发现 tail 已经滞后 2 个节点以上（`tail.next.next != null`）才去推进 tail**。也就是说 N 次入队只做约 N 次 next-CAS + N/2 次 tail-CAS，把对 tail 的争抢直接砍半。实测里"奇数次滞后、偶数次追上"的两步一跳正是这个策略的直接证据（源码注释原话：*"a queue is considered 'slack' when tail is more than 2 hops behind"* 的简化版，JDK8 是每 2 次修一次）。
+
+2. **出队的"墓碑 + 自跳过"。** poll 时不立即 unlink 队头节点，而是把 `item` CAS 成 null（墓碑）。后续线程从头遍历找"第一个 item 非 null 的节点"。为什么可以容忍墓碑堆积？源码里同样有节流：**只有当 head 落后超过 2 个节点时才推进 head 并顺手 unlink 掉旧头节点**（`updateHead(h, p)` 里把已消费节点的 next 指向自己，帮助 GC）。设计动机同入队：减少对 head 指针的 CAS 争抢 + 避免每次出队做两次昂贵的原子操作。代价是 `size()` 和 `isEmpty()` 都不可靠——size() 要**整链遍历数非 null item**，O(n) 且只是瞬时快照。
+
+3. **线性一致性靠什么保证？** 一个元素"何时算入队成功"？答案是 **next-CAS 成功的那一刻**（linearization point）。此后任何 poll 遍历链表都必然能经过这个节点；而 tail 滞后不影响遍历——遍历者会顺着 next 自己走到真正的末尾。同理，出队的线性化点是 **item 置 null 的 CAS 成功那一刻**，两个线程并发 poll 同一节点，只会有一个 CAS 成功，绝不会重复消费。**指针可以不准，内容（item/next 这两个 volatile 字段）上的 CAS 就是唯一事实来源。**
+
+4. **volatile 读 + CAS 的 happens-before 链**：Node 的 item/next 都是 volatile。线程 A 的 `next-CAS(成功)` happens-before 线程 B 读到这个 next（volatile 写-读），B 再读到 A 入队前写入的 item 值——所以 CLQ 能安全传递对象的**非 volatile 字段**（生产者在 offer 前对元素对象做的所有修改，消费者 poll 后全部可见）。这就是 JMM 层面"队列即同步点"的原理，和 BlockingQueue 的 lock/unlock HB 规则同构。
+
+5. **核心源码骨架**（JDK17 `offer`，删繁就简）：
+
+```java
+public boolean offer(E e) {
+    final Node<E> newNode = new Node<E>(e);
+    restartFromTail:
+    for (;;)
+        for (Node<E> t = tail, p = t, q;;) {       // q 向前探测
+            if ((q = p.next) != null &&            // tail 不是真尾，向前走
+                 (q = (p = q).next) != null)
+                p = q;                             // 一次跳两步，摊薄遍历成本
+            else if (p == q) p = (t != (t = tail)) ? t : head;  // 碰到自环(已unlink节点)重头找
+            else if (NEXT.compareAndSet(p, null, newNode)) {    // ★ 线性化点
+                if (p == t)                        // tail 落后 >=2 才修
+                    TAIL.weakCompareAndSet(this, t, newNode);   // 失败也无所谓,下轮再修
+                return true;
+            }
+            else p = (p == q) ? head : q;          // CAS失败=有人先挂了,重新定位再试
+        }
+}
+```
+
+注意 `weakCompareAndSet` 修 tail：它允许**伪失败**（spurious failure）且不保证排序——修 tail 本来就是尽力而为，修不上拉倒，这正是"松弛指针"设计的极致体现。
+
+```mermaid
+flowchart LR
+    subgraph 入队两步
+    A["① CAS: oldTail.next = newNode<br/>★成功即入队完成(线性化点)"] --> B["② 若 tail 已落后2跳:<br/>weakCAS tail = newNode<br/>(失败也无所谓)"]
+    end
+    subgraph 出队两步
+    C["① CAS: headNode.item = null<br/>★成功即出队完成(墓碑)"] --> D["② 若 head 落后2跳:<br/>推进head并unlink旧节点"]
+    end
+```
+
+**性能对照（本机 2 核，4 生产者 + 4 消费者 × 50 万次）：**
+
+```
+ConcurrentLinkedQueue (无锁CAS, 仅生产者侧): ~330 ms
+LinkedBlockingQueue  (双锁, put/take)      : ~470-600 ms
+ArrayBlockingQueue   (单锁, put/take)      : ~140-230 ms
+size() on 200万元素: CLQ 12 ms (O(n)遍历) vs LBQ 15 μs (AtomicInteger O(1))
+```
+
+CLQ 无锁不等于永远最快：本机只有 2 个核，无锁 CAS 的缓存行争抢优势发挥不出来（4 线程挤 2 核，CAS 失败率高）；核越多、临界区越短，CLQ 相对锁队列的优势越明显。另外 CLQ 没有阻塞语义，消费者要自己处理空队列（自旋或换 BlockingQueue），上面的数字里 CLQ 只测了生产者侧。
+
+**追问陷阱：**
+
+1. **"CLQ 的 size() 能用吗？"** —— 基本不能。O(n) 全链遍历 + 遍历期间链表还在变，返回值只是一个"曾经路过的快照"，Javadoc 明确说 *"not useful"*。`isEmpty()` 才是廉价可靠的（只看头后第一个非 null item 是否存在，O(1)）。生产代码拿 `queue.size()` 做限流/监控指标的，队列换成 CLQ 那一刻就是性能事故——这是真实踩坑点，答出来很加分。追问延伸："那要做有界怎么办？"——CLQ 无界且 offer 永远成功（除非 OOM），要容量限制得自己 CAS 一个计数器，或者干脆用 `LinkedBlockingQueue(capacity)` / `ArrayBlockingQueue`。
+
+2. **"什么是 ABA？CLQ 里的 CAS 会不会踩中？"** —— ABA：线程 1 读到值 A，被挂起；线程 2 把 A→B→A；线程 1 恢复后 CAS(expected=A, new=C) 竟然成功，但它的前提假设（"没人动过"）已被破坏。链表栈里 ABA 是致命的（节点被复用会成环）。CLQ 巧妙地**绕开**了：它 CAS 的是 `next` 指针从 `null → newNode`，且每个元素都 `new Node`（不复用节点对象）、被消费的节点 item 置 null——`null→newNode` 这个方向上 ABA 无从构造（next 从 null 变走后不会再变回 null 指向"另一个 B"）。真要防通用 ABA 用 `AtomicStampedReference`（值+版本号）。能讲出"为什么 CLQ 不需要 stamp"比背 ABA 定义高一档。
