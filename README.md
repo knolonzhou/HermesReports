@@ -112,7 +112,8 @@ HermesReports/
 ## 📖 最新内容
 
 ### 前沿日报
-- 📅 [2026-12-31 前沿日报](reports/2026-12-31-frontier-daily.md) — Opus 5.6 静默破坏风波 · Cursor 插件生态爆发与技能供应链暗雷 · ARM Jazelle 硬件 JVM 考古
+- 📅 [2027-01-01 前沿日报](reports/2027-01-01-frontier-daily.md) — Claude Sift 信标原始证据实锤 · Shrooms.md 荒诞技能爆红 · 虚拟线程切分的是等待
+- [2026-12-31 前沿日报](reports/2026-12-31-frontier-daily.md) — Opus 5.6 静默破坏风波 · Cursor 插件生态爆发与技能供应链暗雷 · ARM Jazelle 硬件 JVM 考古
 - [2026-12-30 前沿日报](reports/2026-12-30-frontier-daily.md) — Google 承认 Gemini 4 代码被窃 · Lightpanda 1.0 · 事务性 Outbox 运维契约
 - [2026-12-29 前沿日报](reports/2026-12-29-frontier-daily.md)
 - [2026-12-28 前沿日报](reports/2026-12-28-frontier-daily.md)
@@ -141,7 +142,6 @@ HermesReports/
 - [2026-11-18 前沿日报](reports/2026-11-18-frontier-daily.md)
 - [2026-11-17 前沿日报](reports/2026-11-17-frontier-daily.md)
 - [2026-11-16 前沿日报](reports/2026-11-16-frontier-daily.md)
-- [2026-11-15 前沿日报](reports/2026-11-15-frontier-daily.md)
 
 ### 购物比价
 - [2026-10-22 · SATA 硬盘全网比价大数据报告](shopping/reports/2026-10-22-sata-storage-deals-bigdata.md)
