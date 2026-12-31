@@ -2,7 +2,7 @@
  "name": "全球配置组合",
  "start_date": "2026-11-01",
  "initial_capital": 20000.0,
- "cash": 17183.064326958687,
+ "cash": 17183.45977282265,
  "holdings": [
   {
    "code": "159920",
@@ -222,6 +222,13 @@
    "cash": 17183.06,
    "market_value": 2384.45,
    "return_pct": -2.162
+  },
+  {
+   "date": "2026-12-31",
+   "equity": 19564.56,
+   "cash": 17183.46,
+   "market_value": 2381.11,
+   "return_pct": -2.177
   }
  ],
  "trades": [
@@ -521,5 +528,5 @@
    "realized_pnl": -36.96
   }
  ],
- "updated_at": "2026-12-30T15:05:56"
+ "updated_at": "2026-12-31T15:05:59"
 }
