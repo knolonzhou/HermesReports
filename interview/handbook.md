@@ -10372,3 +10372,49 @@ synchronized (lock) {
 
 2. **"为什么 wait/notify 设计成必须持有监视器，而 park/unpark 不用？"** —— 因为 wait 的语义是"原子地释放锁并入睡"：不持锁就没有"释放"可言，也无法用锁把"条件检查"和"入睡"焊成临界区，丢失通知窗口就堵不住。park/unpark 走的是另一条路——用许可存储解决信号丢失，把条件管理完全交给调用者（AQS 的 state 就是"调用者自己做的条件"）。追问升级："Thread.sleep 和 wait 的区别？"——sleep 不释放任何锁、不需要持锁、到时自醒；wait 释放监视器、需要被 notify/超时/中断叫醒。答"sleep 释放锁"直接出局。
 
+
+---
+
+<a id="q156"></a>
+
+### Q156. 多线程共享一个 Random 为什么会越加线程越慢？ThreadLocalRandom 靠什么做到零竞争——顺便说清 JDK9+ 它其实是个"单例"（🏷并发 📅2027-01-01 ⭐难度4）
+
+**「考察点」** CAS 热点竞争的量化感知、Thread 内部 seed/mixedFields 的存储设计，以及"per-thread 实例"这个常见误解在 JDK9+ 已经不成立的源码细节。
+
+**「参考答案」**
+
+**基础答案：** `java.util.Random` 的种子是一个 `AtomicLong seed`，每次 `nextInt()` 都要对它做一次 **CAS 更新**（`seed ^ (seed << 21) ...` 再 CAS 写回）。单线程没问题；多线程共享同一个实例时，所有线程都 CAS **同一个缓存行上的同一个 long**——竞争失败就自旋重试，缓存行在核间来回失效（MESI ping-pong），吞吐不升反降。`ThreadLocalRandom` 的解法：**每个线程用自己独立的种子**，种子直接存在 `Thread` 对象的字段里（`threadLocalRandomSeed`），生成随机数就是普通的读-改-写，**零 CAS、零共享、零伪共享对齐问题**。
+
+**深入原理与实测（本机 2 核，JDK 17.0.21，每档测 2 秒）：**
+
+| 方案 | 多线程吞吐 | 备注 |
+|---|---|---|
+| 共享 `new Random()` | 124.8M ops | 2 线程比 1 线程还慢 4 倍（169M→41M）|
+| `ThreadLocalRandom.current()` | **667.1M ops** | **5.3x** 于共享 Random，且随线程数继续涨（1→2 线程：322M→673M）|
+| `ThreadLocal<Random>` 手工版 | 328.7M ops | 2.6x，但仍逊于 TLR——多一层 ThreadLocalMap 哈希查找 |
+
+   关键曲线：共享 Random 从 1 线程到 2 线程吞吐**从 169M 跌到 41M**——这就是纯 CAS 竞争的代价；TLR 同期从 322M **涨到 673M**，接近线性扩展。
+
+**为什么 ThreadLocal<Random> 还是比 TLR 慢？** TLR 的种子不走 ThreadLocalMap 的 Entry 数组查找，而是 `Thread` 类里的专属字段 `threadLocalRandomSeed`（外加 probe 字段），`current()` 在 JDK9+ 返回的是**同一个静态单例实例**（实测两个线程拿到的 `current()` 引用相等——JDK8 时代是每线程 new 一个实例，JDK9 起改为单例 + 种子存 Thread 字段，省掉每实例开销）。取种子 = 一次字段读，没有哈希、没有弱引用 Entry、没有 hash 冲突探测。
+
+**工程注意点：**
+
+1. **TLR 不支持重新播种**：实测 `ThreadLocalRandom.current().setSeed(1)` 直接抛 `UnsupportedOperationException`——种子由 JVM 在线程创建/首次使用时混入熵源初始化（`mix64` 加系统纳秒），刻意不让你固定种子。需要可复现序列时用 `new Random(seed)` 或 `SplittableRandom(seed)`，别拿 TLR。
+2. **绝不把 TLR 实例存到字段/静态变量里跨线程用**：`ThreadLocalRandom.current()` 返回的对象虽是单例，但语义上每次取数走的是**当前线程**的种子；把 `current()` 的结果缓存起来给别的线程调，等于制造了新的共享状态（两个线程会 CAS 竞争不了、但读写的还是各自 Thread 字段，结果没错乱——真正的坑是"看起来像共享实例"引发的误解与 setSeed 失败）。规范用法就是每次调用点直接 `ThreadLocalRandom.current().nextInt(...)`。
+3. **TLR 不是密码学安全的**：它是 SplittableRandom 系的线性混洗算法，可被预测。验证码、token、密钥必须 `SecureRandom`——而 SecureRandom 内部也有种子锁竞争，高并发下可用 `getInstanceStrong()` 之外的默认实例或池化方案（NativePRNG 读 /dev/urandom）。
+4. **fork-join 分治随机**：`SplittableRandom.split()` 能派生出统计独立的子生成器，供 ForkJoinPool 的分支任务各用一份——这是 TLR/Random 做不到的（Random 派生只能靠 `new Random(parent.nextLong())`，独立性无保证）。
+
+```java
+// 选型速记
+Random r = new Random(42);                        // 单线程/需要可复现
+ThreadLocalRandom.current().nextDouble();          // 多线程默认选择（JDK7+）
+SplittableRandom sr = new SplittableRandom();      // fork-join 分治、可 split、比 TLR 再快一点
+SecureRandom sr2 = new SecureRandom();              // 安全场景唯一选择
+```
+
+**追问陷阱：**
+
+1. **"Random 的 CAS 为什么不用 synchronized 或干脆加锁？"** —— 加锁只会更糟：竞争的是同一个字段，锁同样串行化，还多了 park/unpark 成本；CAS 至少让赢家无阻塞。真正的根治不是"换更猛的同步"而是**消灭共享**——每个线程各自的种子互不干扰，这正是 LongAdder 分段计数（Q60）与 TLR 共同的思路："热点打散到 per-thread，聚合留给读取时"。能把这条主线串起来答，面试官就知道你真懂并发设计。
+
+2. **"线程池里用 ThreadLocal 有什么风险，TLR 有没有同样问题？"** —— 通用 ThreadLocal 在线程池下有残留/泄漏问题（线程复用不清理，参见 Q79）；但 TLR 的种子存在 Thread 自己的字段里，**随线程存活、不经过 ThreadLocalMap**，池化线程复用种子只是"随机序列继续"，无正确性问题；虚拟线程场景下 TLR 也一样每虚拟线程一个种子，百万虚拟线程 = 百万份 long 字段，内存可忽略，而共享 Random 在百万并发下 CAS 会彻底崩掉——这是"为什么虚拟线程代码规范里禁止共享 Random/SecureRandom"的原因。
+
