@@ -94,8 +94,17 @@ def parse_file_v2(txt, mtime, query):
         if fm:
             date = fm.group(2)
             if fm.group(1) and fm.group(1) != _CUR_Y2:
-                # full YY-MM-DD footer only appears for previous-year deals -> stale
-                expired = True
+                # full YY-MM-DD footer only appears for previous-year deals.
+                # Usually stale, but around New Year they can be days old —
+                # keep them if within the 14-day rolling window.
+                try:
+                    import datetime as _dtx
+                    _now = _dtx.date(2000 + int(_CUR_Y2), int(time.strftime('%m')), int(time.strftime('%d')))
+                    _dd = _dtx.date(2000 + int(fm.group(1)), int(date[:2]), int(date[3:5]))
+                    if (_now - _dd).days >= 14:
+                        expired = True
+                except Exception:
+                    expired = True
         else:
             dm = NEW_DATE_RE.search(chunk[:900])
             if dm:

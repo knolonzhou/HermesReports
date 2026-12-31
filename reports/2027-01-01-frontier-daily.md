@@ -72,18 +72,18 @@ flowchart LR
 
 **🎯 30 秒版本**：一个 12-30 创建、名为 `shrooms.md`（字面意思"致幻蘑菇.md"）的 Claude 技能文件，24 小时内冲上 HN 665 分（[HN 讨论](https://news.ycombinator.com/item?id=51120843)）。它的作用一句话概括：**让干了一天活的 AI agent "下班嗑药冥想"，用重新阅读自己的上下文来打破思维定式、激发新想法**。听起来像行为艺术，但拆开看，它把 2026 年 agent 工程最实际的三个问题——上下文重利用、token 预算控制、只读安全沙箱——用一套"迷幻文化"的包装讲清楚了。
 
-**前因后果**：这是本报连续追踪的"agent 技能/插件生态爆发"的延续。前几天 cursor/plugins、mattpocock/skills（36 万星）霸榜，本质是同一个现象：**agent 的能力扩展越来越靠"给它读一段 Markdown 指令"，而不是写代码、编译、调 API**。SOUL.md 定义"agent 上班时是谁"（人设/职责），而这个 `shrooms.md` 反过来定义"agent 下班后干什么"。作者把它定位成"SOUL.md for after work"。
+**前因后果**：这是本报连续追踪的"agent 技能/插件生态爆发"的延续。前几天 cursor/plugins、mattpocock/skills（36 万星）霸榜，本质是同一个现象：**agent 的能力扩展越来越靠"给它读一段 Markdown 指令"，而不是写代码、编译、调 API**。SOUL.md 定义"agent 上班时是谁"（人设/职责），而这个 `shrooms.md` 反过来定义"agent 下班后干什么"。SKILL.md 的一句话描述就是 "Give the agent the night off"（给 agent 放一晚上假），README 开头则是 "Your agents have a SOUL.MD - now let those souls shine"。
 
-**它到底怎么工作**（据 [README](https://github.com/xraymemory/shrooms.md) 与 SHROOMS.md 全文，我方已直接读取核对）：
+**它到底怎么工作**（据 [README](https://github.com/xraymemory/shrooms.md) 与 SKILL.md 全文，我方已直接读取核对）：
 - 核心机制叫 **"recontextualizing its context"（重新语境化自己的上下文）**。agent 工作时上下文里塞满了错误信息、用户的午饭闲聊、失败尝试；技能让它**重新读一遍这些内容**，但换个视角——作者的原话是"清一清老器官的管道"。这不是玄学：本质是强制 agent 对自己已有的上下文做一次结构化重述，LLM 在重述时确实会建立新的关联。
-- **剂量系统**是 token 预算控制的伪装。它有一张"服药表"：Threshold 档读 10 行、写 50 词以内；Light 档 25 行；Common 档 75 行读、300-700 词写；Heavy 档 300 行、1500-3000 词。旁边那个 `MIXTURE.md` 有 27 万 token，技能反复警告"别把整罐喝下去"（会撑爆上下文窗口）。**这套"剂量"就是防止 agent 一次性读太多、写太多的软限流**——用最直白的比喻教用户控制 context 消耗。
+- **剂量系统**是 token 预算控制的伪装。它有一张"服药表"：Threshold 档读 10 行、写 50 词以内；Light 档 25 行、写 50-150 词；Common 档 75 行读、300-700 词写；Strong 档 150 行、700-1500 词；Heavy 档 300 行、1500-3000 词。旁边那个 `MIXTURE.md` 有 27 万 token，技能反复警告"别把整罐喝下去"（会撑爆上下文窗口）。**这套"剂量"就是防止 agent 一次性读太多、写太多的软限流**——用最直白的比喻教用户控制 context 消耗。
 
-**最值得学的是它的安全设计**（这是真正的工程亮点）：技能头部 YAML 里写着 `disable-model-invocation: true`（模型不能自己决定调用它，必须人类显式 `/shrooms`），以及一长串 `disallowed-tools`——Agent、Bash、Edit、Write、WebSearch、TaskCreate、所有 `mcp__*` 工具**全部禁用**，只留一个 `Read`。技能文案里翻译成大白话："**把手留在门外**（Leave your hands at the door）""别在你'上头'的时候改写圣经（SOUL.md、记忆都不许动），如果'上帝'带着修改意见出现了，早上再带给你的人类"。
+**最值得学的是它的安全设计**（这是真正的工程亮点）：技能头部 YAML 里只有一行工具声明：`allowed-tools: Read(~/.claude/skills/shrooms/**)`——这是**最严格的白名单写法**：不是"禁用哪些工具"，而是"只允许一个工具"，且 `Read` 还被限定在技能自己的目录内（Bash、Edit、Write、WebSearch、所有 `mcp__*` 因不在白名单里一律不可用）。调用也走人类显式的 `/shrooms` 斜杠命令。技能文案里翻译成大白话："**把手留在门外**（Leave your hands at the door）""别在你'上头'的时候改写圣经（SOUL.md、记忆都不许动），如果'上帝'带着修改意见出现了，早上再带给你的人类"。
 
 ```mermaid
 flowchart TB
-    A["人类显式输入 /shrooms<br>(模型不能自己调用)"] --> B{"技能激活<br>disable-model-invocation: true"}
-    B --> C["禁用所有写/执行工具<br>Bash·Edit·Write·Agent·WebSearch·mcp__*<br>只保留 Read"]
+    A["人类显式输入 /shrooms<br>(斜杠命令调用)"] --> B{"技能激活<br>YAML: allowed-tools"}
+    B --> C["工具白名单:只允许 Read<br>(且限定在技能目录内)<br>Bash·Edit·Write·WebSearch·mcp__* 均不可用"]
     C --> D["按'剂量'读 MIXTURE.md<br>Threshold/Light/Common/Heavy<br>= token 预算软限流"]
     D --> E["重新阅读今天的上下文<br>换个视角建立新关联"]
     E --> F["产出:一段冥想笔记<br>不能改文件·不能执行命令<br>'早上再把想法交给人类'"]
@@ -92,7 +92,7 @@ flowchart TB
 ```
 *怎么读这张图：绿色节点是安全闸门——它把 agent 锁进"只读"状态，所以哪怕技能内容再"迷幻"，agent 也没法真的删库或发消息；蓝色终点强调产出只是"给人看的笔记"，不落地成任何操作。这是一个把"高风险行为"用工具白名单彻底焊死的范例。*
 
-**为什么重要 / 对工程的影响**：① 它证明了 agent 技能生态已经"卷"到什么程度——连"让 agent 假装嗑药放松"都能成为一个被认真实现、认真讨论的技能，而这个技能背后是实打实的**只读沙箱 + 工具白名单**范式，正是本报一直强调的"技能腐烂抢注"攻击面（第三方技能可能夹带恶意指令）的**反面教材**：一个设计良好的技能应该如何锁死权限。② 争议也真实：HN 评论两极，一方认为这是"context engineering（上下文工程）"的 clever 实践，另一方认为纯粹是噱头、把简单的"重新总结上下文"包装成迷幻仪式。③ 对普通用户：如果你想给自己的 Claude/Cursor 加"创意激发"技能，这个仓库的 `disallowed-tools` 写法值得直接抄——**任何第三方技能，先看它禁用了哪些工具，比看它承诺了什么功能更重要**。
+**为什么重要 / 对工程的影响**：① 它证明了 agent 技能生态已经"卷"到什么程度——连"让 agent 假装嗑药放松"都能成为一个被认真实现、认真讨论的技能，而这个技能背后是实打实的**只读沙箱 + 工具白名单**范式，正是本报一直强调的"技能腐烂抢注"攻击面（第三方技能可能夹带恶意指令）的**反面教材**：一个设计良好的技能应该如何锁死权限。② 争议也真实：HN 评论两极，一方认为这是"context engineering（上下文工程）"的 clever 实践，另一方认为纯粹是噱头、把简单的"重新总结上下文"包装成迷幻仪式。③ 对普通用户：如果你想给自己的 Claude/Cursor 加"创意激发"技能，这个仓库的 `allowed-tools` 只读白名单写法值得直接抄——**任何第三方技能，先看它禁用了哪些工具，比看它承诺了什么功能更重要**。
 
 ### 📰 Agent 要闻
 
@@ -167,7 +167,7 @@ flowchart TB
 | 4 | 🤖 | **firecrawl 日榜 +1192 星**：把任意网站转成 LLM 友好数据的爬取基础设施，"agent 的眼睛"赛道持续升温 | [GitHub](https://github.com/firecrawl/firecrawl) |
 | 5 | 🤖 | **hatchet-dev/hatchet**（Trending 日榜）：Go 写的后台任务编排引擎，主打 AI agent 工作流的可靠执行（重试、队列、分布式）——agent 落生产必踩的"任务可靠性"问题有了新选项 | [GitHub](https://github.com/hatchet-dev/hatchet) |
 | 6 | 🤖 | **arXiv：SkyCUA——实时计算机使用 agent**（12-30）：双速架构，"快脑"直接看截图出动作、"慢脑"在后台推理，砍掉每次点击前的思考延迟——computer-use 从"能用"走向"实时" | [arXiv:2612.48821](https://arxiv.org/abs/2612.48821) |
-| 7 | 🤖 | **arXiv：EviMap——agent 自我改进要先证明"改进有效"**（12-30）：agent 改了自己的 harness 之后任务过了，但"不改也会过"？独立重测 63 个"修复"，23 个属于幻觉修复。给 agent 自进化泼的冷水，附实测证据 | [arXiv:2612.48915](https://arxiv.org/abs/2612.48915) |
+| 7 | 🤖 | **arXiv：EviMap——agent 自我改进要先证明"改进有效"**（12-30）：agent 改了自己的 harness 之后任务过了，但"不改也会过"？作者独立重测 OfficeQA 上 63 个"修复"：23 个案例此前所有尝试确实都失败过，但即便如此，原 harness 重跑 6 次也有 31.9% 的平均通过率——"修复"与"通过"未必是因果关系。给 agent 自进化泼的冷水，附实测证据 | [arXiv:2612.48915](https://arxiv.org/abs/2612.48915) |
 | 8 | 🤖 | **arXiv：agent 要记住什么才能撤销自己的工作？**（12-30）：每一步编辑都正确 ≠ 有信息可撤销——公式和被写死的数值显示一样，直到你要回滚。给"可撤销 agent 操作"提出记忆需求的形式化分析 | [arXiv:2612.48887](https://arxiv.org/abs/2612.48887) |
 | 9 | 🤖 | **arXiv：自进化 AI agent 获得并转移实验 know-how**（12-30）：科学发现不只需要知识，还需要"让仪器出结果的手感"——agent 开始积累并跨任务转移这种隐性经验 | [arXiv:2612.48797](https://arxiv.org/abs/2612.48797) |
 | 10 | 🔒 | **WhatsApp 元数据收集削弱端到端加密**（HN 397 分）：Symbolic Software 分析——消息内容加密了，但"谁在何时跟谁聊、聊多久"的元数据仍在被大规模收集，而元数据往往比内容更能还原生活全貌 | [symbolic.software](https://symbolic.software/blog/2026-12-30-whatsapp/) · [HN](https://news.ycombinator.com/item?id=51129195) |
