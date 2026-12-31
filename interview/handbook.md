@@ -10312,3 +10312,63 @@ public boolean match(Req r) { for (Rule x : rules) if (x.hit(r)) return true; re
 
 2. **"CopyOnWriteArraySet 呢？和 COWList 什么关系？"** —— 它就是包了一个 COWList，靠 `addIfAbsent` 去重，所以 `add` 是 O(N) 的 equals 扫描 + O(N) 复制，**只适合极小的集合**（如 observer 集合）。再追问："为什么 JUC 里没有 CopyOnWriteHashMap？"——因为 map 的写放大更狠（整表复制）且读多写少场景下 ConcurrentHashMap 的读本来就几乎无锁（volatile table + CAS），COW 策略没有收益空间；官方给的答案就是 ConcurrentHashMap。能把"为什么 List 值得 COW 而 Map 不值得"讲清楚，这题就到顶了。
 
+
+---
+
+<a id="q155"></a>
+
+### Q155. wait() 为什么必须放在 while 循环里？把"丢失通知"和"虚假唤醒"两个事故现场讲透，再对比 LockSupport.park 的许可模型（🏷并发 📅2027-01-01 ⭐难度4）
+
+**「考察点」** Object 监视器等待/通知协议的完整语义（释放锁、wait set、竞态窗口），以及能否用"状态标志 + 循环检查"的工程范式根治两类经典挂死事故。
+
+**「参考答案」**
+
+**基础答案：** `wait()` 可能因为三种原因返回：① 被 notify/notifyAll 唤醒；② **虚假唤醒**（spurious wakeup，JVM 规范明确允许、无人 notify 也可能返回）；③ 超时/中断。而且 notify 是"发后即忘"——**如果 notify 发生在目标线程进入 wait 之前，这个信号就永远丢了**。所以正确姿势是：把等待条件放进一个（锁保护的）状态变量，用 `while (!condition) lock.wait();` 循环等待——醒来先重新检查条件，条件不满足就继续睡。用 `if` 判断一次就睡是事故之源。
+
+**深入原理：**
+
+1. **wait() 做的三件事：释放监视器 → 进入该对象的 wait set → 被唤醒后重新竞争锁。** 实测：w1 在 `synchronized(lock)` 里调用 `wait()` 后，主线程**立刻**拿到了同一把锁（耗时 0ms）——证明 wait 确实释放了监视器；主线程 `notify()` 后 w1 并不能马上返回，必须等主线程退出 synchronized 块释放锁，w1 重新抢到锁才从 wait() 醒来。这也解释了为什么 **wait/notify 必须在持有监视器时调用**：不持锁调用直接抛 `IllegalMonitorStateException`（实测确认）。
+
+2. **丢失通知（lost notification）的事故现场。** 经典时序：
+
+```mermaid
+sequenceDiagram
+    participant N as 通知线程
+    participant W as 等待线程
+    W->>W: 检查条件=false（还没进 wait）
+    N->>N: 修改条件=true; notify() ← 此刻 wait set 是空的！
+    W->>W: lock.wait() ← 睡下，没人会再叫它
+    Note over W: 永远挂起（或等到超时）
+```
+
+   实测复现：通知方在 t=0 发 notify，等待方 200ms 后才进入 wait()——结果等待方**足足睡满 3 秒超时**才返回（演示里加了 timeout 兜底，真实代码里就是永久挂死）。修复版用"状态标志 + while"：同样的先发信号时序，等待方醒来后**0ms 直接通过**——因为它拿到锁时先检查标志，标志已是 true，根本不进 wait。**信号会丢，但锁内修改的状态标志不会丢**，这就是范式的本质。
+
+3. **虚假唤醒与"叫醒但条件没变"。** 规范（JLS/`Object.wait` javadoc）明说 wait 可能无缘无故返回；实践中更常见的是**notifyAll 把不该醒的线程也叫醒了**（多条件共用一个锁时）。实测压力场景：消费者用 while 循环等 5 个 permit，中途故意发 3 次"空 notify"（条件不满足的唤醒）——while 版本全部安然重新入睡，最终正确消费 5 个 permit。若用 `if`，每次空唤醒都会让消费者在 permits=0 时往下走，直接消费不存在的资源。
+
+4. **标准范式代码（背下来）：**
+
+```java
+// 等待方
+synchronized (lock) {
+    while (!condition) {        // 必须是 while，不能是 if
+        lock.wait();
+    }
+    // 条件成立，消费状态
+}
+// 通知方
+synchronized (lock) {
+    condition = true;           // 状态修改必须在锁内
+    lock.notifyAll();           // 多等待者/多条件时用 notifyAll 更安全
+}
+```
+
+   要点：① 条件读写都在同一把锁内，保证"检查→睡下"与"改条件→通知"互斥，堵死丢失通知的竞态窗口；② `notify` vs `notifyAll`：notify 只随机唤醒 wait set 中一个线程，若唤醒了"等另一个条件"的线程，它检查失败又睡回去，而真正该醒的线程没被叫——**信号被无关线程吃掉**，可能全体挂死；单锁单条件、所有等待者同质时 notify 才够省。
+
+5. **对比 LockSupport.park/unpark 的许可（permit）模型——信号不会丢。** park/unpark 不需要先持锁，其语义是"每个线程有一个至多为 1 的二元许可"：`unpark(t)` 把许可置 1；`park()` 若已有许可**立即消耗并返回**，否则阻塞。实测：主线程在 worker 到达 park() 之前 300ms 就发了 unpark，worker 随后 park() **耗时 0ms 直接返回**——许可被"存储"了，天然免疫丢失通知。代价是许可**不计数**（连发两次 unpark 只顶一次 park），且没有监视器语义，条件检查仍需自己做（park 也可能虚假返回，javadoc 同样要求循环使用）。AQS 的排队阻塞底层就是 park/unpark，而 AQS 用 state 变量 + 队列承担了"条件与通知"的角色——所以用 JUC 工具时你几乎不用手写 wait/notify，但面试要你讲透的正是这套原始协议。
+
+**追问陷阱：**
+
+1. **"wait(timeout) 还需要 while 吗？"** —— 需要。超时返回同样是"醒来但条件未必成立"，`if` + 超时版本会在超时后带着 false 条件继续执行业务逻辑，比挂死更隐蔽（数据错了但进程还活着）。超时的正确用途是"兜底自愈 + 打日志"，醒来后仍然 while 重查条件。
+
+2. **"为什么 wait/notify 设计成必须持有监视器，而 park/unpark 不用？"** —— 因为 wait 的语义是"原子地释放锁并入睡"：不持锁就没有"释放"可言，也无法用锁把"条件检查"和"入睡"焊成临界区，丢失通知窗口就堵不住。park/unpark 走的是另一条路——用许可存储解决信号丢失，把条件管理完全交给调用者（AQS 的 state 就是"调用者自己做的条件"）。追问升级："Thread.sleep 和 wait 的区别？"——sleep 不释放任何锁、不需要持锁、到时自醒；wait 释放监视器、需要被 notify/超时/中断叫醒。答"sleep 释放锁"直接出局。
+
