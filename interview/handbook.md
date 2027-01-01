@@ -24,6 +24,9 @@
 - [Q133. @Value 和 @ConfigurationProperties 到底差在哪？属性优先级链、宽松绑定和底层 Binder 一次讲透（实测）](#q133)（📅2026-12-25 ⭐4）
 - [Q134. Spring AOP 的拦截器链是怎么执行成"洋葱"的？ReflectiveMethodInvocation 递归 proceed() 讲透（实测）](#q134)（📅2026-12-25 ⭐5）
 - [Q135. @ConditionalOnMissingBean 凭什么"用户定义了就让步"？DeferredImportSelector 延迟注册时序 + ConditionEvaluationReport 实测](#q135)（📅2026-12-25 ⭐5）
+- [Q157. SpringApplication.run() 的 9 个事件时间线：@EventListener 为什么收不到 ApplicationStartingEvent？ApplicationContextInitializer 的时机与用途（实测）](#q157)（📅2027-01-02 ⭐4）
+- [Q158. @Value("${key}") vs @Value("#{expr}")：占位符与 SpEL 两条管线，SpEL 注入 RCE 实弹、两种 EvaluationContext 边界与 31 倍编译提速](#q158)（📅2027-01-02 ⭐4）
+- [Q159. ctx.close() 销毁顺序为什么是创建逆序？@PreDestroy/DisposableBean/destroyMethod 固定序、inferred destroyMethod、kill -9 vs SIGTERM 优雅关闭（真机实测）](#q159)（📅2027-01-02 ⭐5）
 
 ### JVM（内存模型/GC/类加载/JIT）
 - [Q16. 对象一定分配在堆上吗？讲讲逃逸分析、标量替换和 TLAB](#q16)（📅2026-10-28 ⭐4）
@@ -10422,6 +10425,7 @@ SecureRandom sr2 = new SecureRandom();              // 安全场景唯一选择
 2. **"线程池里用 ThreadLocal 有什么风险，TLR 有没有同样问题？"** —— 通用 ThreadLocal 在线程池下有残留/泄漏问题（线程复用不清理，参见 Q79）；但 TLR 的种子存在 Thread 自己的字段里，**随线程存活、不经过 ThreadLocalMap**，池化线程复用种子只是"随机序列继续"，无正确性问题；虚拟线程场景下 TLR 也一样每虚拟线程一个种子，百万虚拟线程 = 百万份 long 字段，内存可忽略，而共享 Random 在百万并发下 CAS 会彻底崩掉——这是"为什么虚拟线程代码规范里禁止共享 Random/SecureRandom"的原因。
 
 
+<a id="q157"></a>
 ### Q157. SpringApplication.run() 的 9 个事件——为什么你的 @EventListener 收不到 ApplicationStartingEvent？ApplicationContextInitializer 到底在哪个时机跑、能拿来干什么？（实测事件时间线）（🏷Spring 📅2027-01-02 ⭐难度4）
 
 **考察点**：Boot 启动过程的分段模型，以及"事件能发给谁"背后的**两套监听器注册表**（SPI vs 容器）。
@@ -10502,6 +10506,7 @@ sequenceDiagram
 
 ---
 
+<a id="q158"></a>
 ### Q158. @Value("${key}") 和 @Value("#{expr}") 到底差在哪？为什么说把用户输入拼进 SpEL 等于交出服务器？StandardEvaluationContext 和 SimpleEvaluationContext 分别允许什么？（含 RCE 实弹 + 31 倍编译提速实测）（🏷Spring 📅2027-01-02 ⭐难度4）
 
 **考察点**：占位符解析与 SpEL 求值是**两条完全不同的管线**，以及 SpEL 的安全边界和性能特性。
@@ -10587,3 +10592,56 @@ flowchart LR
 **实测代码位置**：`/root/.hermes/cache/scratch/iq_20270102/lab/exp2`（九项验证）与 `lab/exp5`（编译模式类型敏感性），全部真实执行。
 
 ---
+
+<a id="q159"></a>
+### Q159. ctx.close() 时 Bean 的销毁顺序凭什么和创建顺序相反？@PreDestroy、DisposableBean、destroyMethod 三者同时存在谁先谁后？kill -9 和 SIGTERM 对优雅关闭意味着什么？（含真机 kill 实测）（🏷Spring 📅2027-01-02 ⭐难度5）
+
+**考察点**：容器关闭的完整链路——SmartLifecycle 先停、单例逆序销毁、三种回调的固定顺序、以及 registerShutdownHook 与 JVM 信号的交互。
+
+**参考答案**：
+
+**基础答案**：`AbstractApplicationContext.close()` → `doClose()` 的固定序列：①发布 ContextClosedEvent → ②`LifecycleProcessor.onClose()`：**按 phase 从大到小**停 SmartLifecycle（先停"最后启动的"，通常是 Web 服务器——实测 phase=MAX_VALUE 的 webServer 第一个 STOP，phase=MIN_VALUE 的 scheduler 最后停；启动时则相反，phase 从小到大 start）→ ③`destroyBeans()`：单例**按依赖图逆序**销毁（依赖别人的先销毁，被依赖的后销毁；无依赖关系时≈注册逆序）→ ④closeBeanFactory → ⑤onClose() 钩子 → ⑥注销 shutdown hook。实测完整输出：
+
+```
+05 START scheduler (phase=-2147483648)     ← 启动:phase 小 → 大
+06 START mqConsumer (phase=0)
+07 START webServer (phase=2147483647)
+09 ===== 调用 ctx.close() =====
+10 STOP  webServer (phase=2147483647)      ← 停止:phase 大 → 小(先关门,后拆货)
+11 STOP  mqConsumer (phase=0)
+12 STOP  scheduler (phase=-2147483648)
+13 @PreDestroy  orderService               ← 销毁:注册逆序 orderService→cache→db
+14 DisposableBean orderService
+15 @PreDestroy  cache
+16 DisposableBean cache
+17 destroyMethod  cache
+18 @PreDestroy  db
+19 DisposableBean db
+20 destroyMethod  db
+21 close() 返回
+22 第二次 close() 无异常(幂等,active 是 AtomicBoolean CAS)
+```
+
+**单个 Bean 内部三种回调的顺序是写死的**：`@PreDestroy`（JSR-250，由 `InitDestroyAnnotationBeanPostProcessor` 注册的 DestructionAwareBeanPostProcessor 触发）→ `DisposableBean.destroy()` → `@Bean(destroyMethod=...)`。为什么是这个顺序？看 `DisposableBeanAdapter.destroy()` 源码：先遍历所有 DestructionAwareBeanPostProcessor（注解在这层），再 `invokeDisposableBean()`，最后 `invokeCustomDestroyMethod()`——设计意图是"注解是用户代码最先知道、接口是框架契约居中、destroyMethod 是给第三方类兜底"。
+
+**② @Bean 的 destroyMethod 默认值是 "(inferred)" 不是空**。不写 destroyMethod 时，Spring 会**反射探测** Bean 类上有没有 `close()` 或 `shutdown()` 方法，有就自动登记为销毁回调——实测 WithClose/WithShutdown 都被自动调用，WithCustom（自定义方法名）不会。想彻底禁用要显式 `@Bean(destroyMethod = "")`。坑：第三方类恰好有个语义不同的 close()（比如连接池的 close 是"归还"不是"销毁"），会被误调用。XML 时代 `default-destroy-method` 同理。
+**③ registerShutdownHook 与 kill 信号：谁能让销毁回调真正跑起来**。`ctx.close()` 只在有人调用它时才发生——JVM 收到 SIGTERM（`kill <pid>`）默认直接终止进程，Spring 一无所知。`registerShutdownHook()`（Boot 里 `SpringApplication.run()` 默认已注册，除非显式关掉）把 `close()` 挂进 JVM shutdown hook，SIGTERM 到来时 JVM 先跑完所有 hook 再退出，销毁回调才有机会执行。真机 kill 实测（本机 exp3b HookDemo，`Thread.sleep(60s)` 等 kill）：
+
+| 场景 | 实测结果（日志文件） |
+|---|---|
+| `registerShutdownHook()` + `kill`（SIGTERM） | `hook.log`：`>>> @PreDestroy fired! 优雅关闭生效` ✅ |
+| 不注册 hook + `kill`（SIGTERM） | `nohook.log`：只有 `NO_HOOK pid=...`，@PreDestroy 无任何输出 ❌ |
+| 注册了 hook + `kill -9`（SIGKILL） | `hook9.log`：只有 `REGISTERED_HOOK pid=...`，@PreDestroy 无输出 ❌ |
+
+结论一句话：**SIGTERM 可被 hook 捕获、SIGKILL（kill -9）在内核层直接抹掉进程，任何 JVM hook 都拦不住**——所以生产上"优雅关闭"的前提是编排系统先发 SIGTERM 并留足宽限期（K8s 的 `terminationGracePeriodSeconds`），而不是指望 kill -9 之后还能收尾。
+
+**追问陷阱**：
+
+1. **"Spring Boot 应用需要自己调 registerShutdownHook 吗？K8s 里 kill Pod 时销毁回调到底跑不跑？"** —— Boot 不需要：`SpringApplication.run()` 内部默认对返回的 context 调了 `registerShutdownHook()`（可用 `setRegisterShutdownHook(false)` 关闭）。K8s 删 Pod 的流程是：Pod 进入 Terminating →（可选 preStop hook）→ 对 1 号进程发 **SIGTERM** → 宽限期（默认 30s）内没退出才补 **SIGKILL**。所以只要 JVM 是 1 号进程（或用 tini/dumb-init 正确转发信号），SIGTERM 会触发 shutdown hook → `ctx.close()` → Web 服务器先 STOP（不再接新请求，见上文 phase 逆序）→ Bean 逆序销毁，宽限期内能完成就是优雅下线。两个常见翻车点：用 `sh -c java ...` 启动导致 shell 是 1 号进程、信号根本没转发给 JVM；以及宽限期小于应用收尾耗时，最后仍被 SIGKILL 硬杀。
+
+2. **"close() 调两次会怎样？close() 之后再 getBean() 呢？"** —— 两次 close() 幂等无异常（实测第 22 行输出）：`doClose()` 入口用 `AtomicBoolean` 的 CAS（`active.compareAndSet(true,false)`）保证只有一个线程真正执行销毁。close() 之后容器 `active=false`，再 `getBean()` 抛 `IllegalStateException: BeanFactory not initialized or already closed`——这也是"shutdown hook 与手动 close() 并发"不会双重销毁的原因。
+
+**实测代码位置**：本机 `/root/.hermes/cache/scratch/iq_20270102/lab/exp3`（完整时间线 DestroyOrderDemo）、`lab/exp3b`（HookDemo + 真机 kill 三组日志 hook.log/nohook.log/hook9.log）、`lab/exp4`（destroyMethod inferred）、`lab/exp6`（依赖图逆序 DepOrderDemo），classpath 为 /root/spring-libs 的 13 个 jar（Spring 6.1.14 / Boot 3.3.5），全部真实执行；exp3 时间线于 2027-01-02 03:5x 重跑复核一致。
+
+---
+
