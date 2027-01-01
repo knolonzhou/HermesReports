@@ -10501,3 +10501,89 @@ sequenceDiagram
 **实测代码位置**：本机 `/root/.hermes/cache/scratch/iq_20270102/lab/exp1`（javac + java 直跑，classpath 为 /root/spring-libs 的 13 个 jar），输出见上文时间线，均真实执行。
 
 ---
+
+### Q158. @Value("${key}") 和 @Value("#{expr}") 到底差在哪？为什么说把用户输入拼进 SpEL 等于交出服务器？StandardEvaluationContext 和 SimpleEvaluationContext 分别允许什么？（含 RCE 实弹 + 31 倍编译提速实测）（🏷Spring 📅2027-01-02 ⭐难度4）
+
+**考察点**：占位符解析与 SpEL 求值是**两条完全不同的管线**，以及 SpEL 的安全边界和性能特性。
+
+**参考答案**：
+
+**基础答案**：
+- `${...}` 是 **Property Placeholder**：纯字符串查表替换，由 BeanFactory 里注册的 `PropertySourcesPlaceholderConfigurer`（Boot 自动配）/`resolveEmbeddedValue` 处理。语法上**只会**查 Environment 的属性，不做任何运算。`${a.b:默认值}` 支持缺省值。
+- `#{...}` 是 **SpEL 表达式**：一门完整的小型语言（属性导航、方法调用、算术/三元、集合投影选择、T() 类型引用、构造 new、bean 引用 @beanName），由 `SpelExpressionParser` 解析成 AST 后对 EvaluationContext 求值。
+- 两者可以嵌套：`#{}` 里可以包 `${}`（先占位符替换、结果作为字符串字面量再进 SpEL）；实测 `#{'${app.name}'.toUpperCase()}` → `ORDER-SERVICE`。
+- **失败模式不同**：`${不存在的key}` 在 Boot 里启动直接抛 `IllegalArgumentException: Could not resolve placeholder`；`#{不存在的属性}` 抛 `SpelEvaluationException EL1007E`。而在**裸 AnnotationConfigApplicationContext**（没注册 PSPC）里，`${no.such.key}` 不抛异常、原样留字面量——实测证实，这解释了"同样的代码单测能过、上 Boot 就炸"的一类问题。
+
+**深入原理（实测九连）**：
+
+**① 处理顺序：先 ${} 后 #{}，且属性值会被"二次求值"。** 实测最阴间的一条：属性 `app.literalSpel=#{1+1}`，字段写 `@Value("${app.literalSpel}")`，注入结果是 **2 而不是字符串 "#{1+1}"**——占位符替换完的字符串会再过一遍 SpEL 检测。这就是**注入链**：只要攻击者能控制任何一个属性值（HTTP header 进 Environment？配置中心被写？`--参数` 被透传？），`@Value("${...}")` 也能触发 SpEL 执行。防御上不能只想"我没写 #{} 就安全"。
+
+**② SpEL 注入 = RCE，实弹验证。** 把模拟的"用户输入"直接喂给 `SpelExpressionParser`：
+
+```java
+String userInput = "T(java.lang.Runtime).getRuntime().exec(new String[]{'echo','PWNED'})";
+Object r = new SpelExpressionParser().parseExpression(userInput).getValue();
+// 实测输出: exec 返回 java.lang.ProcessImpl ← 命令真的执行了
+```
+
+这不是理论——CVE 史上真实踩雷的有 Spring Data REST（CVE-2017-8046，PATCH 请求的 jsonPath 走 SpEL）、Spring Cloud Function（CVE-2022-22963，routing-expression 请求头）、以及无数自研"规则引擎/动态过滤"功能。**任何 `parseExpression(用户可控字符串)` 都是 RCE 漏洞**，因为 StandardEvaluationContext 默认开放 T()、构造器、任意 public 方法调用。
+
+**③ 两个 EvaluationContext 的本质区别是白名单/黑名单。**
+
+| | StandardEvaluationContext | SimpleEvaluationContext |
+|---|---|---|
+| 设计意图 | 全功能 | 数据绑定子集（安全） |
+| T() 类型引用 | ✅ | ❌ 实测抛 EL1005E: Type cannot be found 'java.lang.Runtime' |
+| new 构造器 / 任意方法 | ✅ | ❌ 仅允许注册过的 DataBindingPropertyAccessor |
+| bean 引用 @name | ✅ | ❌ |
+| 属性读写 | 反射全开 | `forReadOnlyDataBinding()` 只读 / `forPropertyAccessors(...)` 定制 |
+
+同一段恶意表达式，Standard 下命令执行、Simple 下直接 EL1005E——实测。规则：**表达式文本来自代码（可信）用 Standard；表达式文本可能沾到用户输入，要么彻底别求值，要么 SimpleEvaluationContext + 只读绑定**。Spring Security 的 `@PreAuthorize("hasRole(...)")` 内部也是受限上下文，但历史 CVE 证明"受限"不等于"限够"。
+
+**④ SpEL 编译模式：解释执行 vs 生成字节码，实测 31 倍。** SpEL 默认每次求值走 AST 解释。开 `SpelCompilerMode.IMMEDIATE` 后，表达式在若干次解释成功后被**动态编译成真实 JVM 字节码类**（`SpelCompiler` 用 ASM 生成，加载进子 ClassLoader）：
+
+```java
+SpelParserConfiguration conf = new SpelParserConfiguration(SpelCompilerMode.IMMEDIATE, cl);
+Expression ex = new SpelExpressionParser(conf).parseExpression("name.length() + 1");
+// 100 万次求值实测: 解释 ~1041 ms vs 编译 ~33 ms → 31.3x,结果一致
+```
+
+代价：编译版本对**类型变化敏感**——字节码是按编译那一刻的值类型生成的，同表达式后续遇到不同类型时，IMMEDIATE 模式直接抛 `SpelEvaluationException EL1072E`（实测：表达式 `v.doubleValue()` 对 Double 编译后，把 v 换成 Integer 立刻炸），MIXED 模式则静默回退解释执行（实测输出 7.0，无异常）。规则引擎场景（同表达式、同类型、高频求值）是编译模式的甜蜜区；类型混杂的动态场景反而更慢（反复重编译）。另外 `#{}` 注解注入只在 Bean 创建时求值一次，编译模式对 @Value 意义不大——它影响的是**运行期反复调用**的 SpEL。
+
+**⑤ 其余实测细节汇总**（一次跑完的九项验证，节选）：
+
+```
+1) ${app.name}          -> order-service          (纯查表)
+2) #{嵌套${}}           -> ORDER-SERVICE len=13   (${} 先替换,结果进 SpEL)
+3) #{T(Integer).parseInt('${app.port}')+1} -> 8081 (SpEL 可调任意静态方法)
+4) ${app.literalSpel}   -> 2                       (属性值里的 #{1+1} 被二次求值!)
+5) Bean 字段 #{systemProperties['java.version']} -> 17.0.21.1 (systemProperties 是内置根对象)
+6) ${no.such.key}       -> ${no.such.key}          (裸 ACAC 无 PSPC:留字面量不抛异常)
+7) 恶意 SpEL(Standard)  -> java.lang.ProcessImpl   (RCE 成立)
+8) 恶意 SpEL(Simple)    -> EL1005E: Type cannot be found 'java.lang.Runtime'
+9) SpEL 100万次: 解释 1041ms vs 编译 IMMEDIATE 33ms → 31.3x
+```
+
+**⑥ SpEL 的内置根对象**：`#root`、`#this`、`systemProperties`、`systemEnvironment`，加上容器注册后 Bean 引用语法 `@beanName`（由 `BeanFactoryResolver` 支撑，只在容器环境可用，裸 parser 里会报错）。集合投影 `list.![field]` 和选择 `list.?[age>18]` 是 Spring Security ACL、动态查询构造里最常用的两个语法。
+
+```mermaid
+flowchart LR
+    A["@Value 字符串"] --> B{"含 #{ } ?"}
+    B -- 否 --> C["resolveEmbeddedValue<br/>PropertyPlaceholderHelper<br/>纯查表替换"]
+    B -- 是 --> D["先对整串做 ${} 替换<br/>(含属性值二次求值风险)"]
+    D --> E["BeanExpressionResolver<br/>SpelExpressionParser"]
+    C --> E2["结果仍是字符串"]
+    E --> F{"EvaluationContext"}
+    F -- Standard --> G["T()/new/方法调用全开<br/>= 潜在 RCE"]
+    F -- Simple --> H["只读数据绑定<br/>类型引用 EL1005E 拒绝"]
+```
+
+**追问陷阱**：
+
+1. **"`@Value('#{...}')` 里能不能再调另一个 Bean 的方法？循环依赖会怎样？"** —— 能，`@beanName.method()` 语法；求值发生在当前 Bean 属性填充阶段，如果引用的 Bean 正在创建中（循环依赖），拿到的是三级缓存里的早期引用——SpEL 表达式把"隐式依赖"藏进了字符串，**IDE 和 @Autowired 依赖分析都看不见它**，这是大型项目里 @Value+SpEL 被诟病的核心原因：依赖关系不可追踪。团队规范通常只允许 `${}` 与简单 `#{}`，禁止跨 Bean 调用。
+2. **"SpEL 注入除了不求值用户输入，还有什么纵深防御？"** —— ① `SimpleEvaluationContext`；② `SpelParserConfiguration` 限制；③ Spring 6.1+ 提供 `setConfigurationPropertyPrefix`/属性级隔离；④ 对表达式做 AST 级黑名单（拦截 `T()`、`new`、方法调用节点）——但历史证明黑名单总被绕（如通过反射链），**白名单才是正解**；⑤ JDK 17+ 可用模块化/SecurityManager 替代品限制 exec，但这已超出框架层。
+3. **"为什么 @ConfigurationProperties 不用 SpEL 而 @Value 用？"** —— 官方立场：@ConfigurationProperties 走 Binder（宽松绑定、类型转换、校验、元数据提示），是**结构化配置**的推荐路径，不支持 SpEL 正是为了消灭注入面和保持配置可静态分析；@Value 是遗留便利设施，支持 SpEL 换来的灵活性伴随全部风险。Boot 文档原话建议新代码优先 @ConfigurationProperties。
+
+**实测代码位置**：`/root/.hermes/cache/scratch/iq_20270102/lab/exp2`（九项验证）与 `lab/exp5`（编译模式类型敏感性），全部真实执行。
+
+---
