@@ -10421,3 +10421,83 @@ SecureRandom sr2 = new SecureRandom();              // 安全场景唯一选择
 
 2. **"线程池里用 ThreadLocal 有什么风险，TLR 有没有同样问题？"** —— 通用 ThreadLocal 在线程池下有残留/泄漏问题（线程复用不清理，参见 Q79）；但 TLR 的种子存在 Thread 自己的字段里，**随线程存活、不经过 ThreadLocalMap**，池化线程复用种子只是"随机序列继续"，无正确性问题；虚拟线程场景下 TLR 也一样每虚拟线程一个种子，百万虚拟线程 = 百万份 long 字段，内存可忽略，而共享 Random 在百万并发下 CAS 会彻底崩掉——这是"为什么虚拟线程代码规范里禁止共享 Random/SecureRandom"的原因。
 
+
+### Q157. SpringApplication.run() 的 9 个事件——为什么你的 @EventListener 收不到 ApplicationStartingEvent？ApplicationContextInitializer 到底在哪个时机跑、能拿来干什么？（实测事件时间线）（🏷Spring 📅2027-01-02 ⭐难度4）
+
+**考察点**：Boot 启动过程的分段模型，以及"事件能发给谁"背后的**两套监听器注册表**（SPI vs 容器）。
+
+**参考答案**：
+
+**基础答案**：`run()` 内部按阶段发布 9 个事件，实测时间线（Spring Boot 3.3.5 / JDK 17 / `WebApplicationType.NONE`，用一个通过 spring.factories 注册的追踪监听器打出）：
+
+```
+[02:47:28.155] EVENT  ApplicationStartingEvent            ← run() 第一步,啥都还没建
+[02:47:28.255] EVENT  ApplicationEnvironmentPreparedEvent ← Environment 组装完毕
+        （banner 打印在这之后）
+[02:47:28.665] INITIALIZER ctx=AnnotationConfigApplicationContext beanDefs=5
+[02:47:28.679] EVENT  ApplicationContextInitializedEvent  ← 容器已 new、Initializer 已跑完,BD 未加载
+[02:47:28.802] EVENT  ApplicationPreparedEvent            ← BeanDefinition 加载完,refresh() 之前
+[02:47:29.042] CONFIG CLASS <init>                        ← refresh() 真正开始实例化 Bean
+[02:47:29.071] EVENT  ContextRefreshedEvent               ← refresh() 完成
+[02:47:29.112] EVENT  ApplicationStartedEvent             ← 之后才打 "Started xxx in 0.958 seconds"
+[02:47:29.115] EVENT  AvailabilityChangeEvent             ← LivenessState.CORRECT
+[02:47:29.119] EVENT  ApplicationReadyEvent               ← Runner 跑完后
+[02:47:29.120] EVENT  AvailabilityChangeEvent             ← ReadinessState.ACCEPTING_TRAFFIC
+[02:47:29.127] EVENT  ContextClosedEvent                  ← ctx.close() 时
+```
+
+关键事实：**前三个 Boot 专属事件（Starting/EnvironmentPrepared/ContextInitialized）发布时，IoC 容器要么不存在、要么还没 refresh**。`@EventListener` 注解是由 `EventListenerMethodProcessor` 在 **refresh 的 finishBeanFactoryInitialization 阶段**扫描并注册到容器的 `ApplicationEventMulticaster` 上的——所以它物理上不可能收到早期事件。想收早期事件只有两条路：`SpringApplication.addListeners(...)`，或在 `META-INF/spring.factories` 里登记 `org.springframework.context.ApplicationListener=你的类`（Boot 3 依然用 spring.factories 注册**监听器/Initializer**，只有自动配置类搬去了 `AutoConfiguration.imports`，两套 SPI 文件别搞混）。
+
+**深入原理**：
+
+**① 两套多播器的"接力"模型。** 早期阶段由 `EventPublishingRunListener`（`SpringApplicationRunListeners` 的唯一默认实现）持有一个**自建**的 `SimpleApplicationEventMulticaster`，里面的监听器来自 `SpringApplication` 构造时通过 `SpringFactoriesLoader` 加载的 SPI 列表 + `addListeners()` 手动添加。到 `contextLoaded` 阶段（ApplicationPreparedEvent 之前），这批监听器被 `context.addApplicationListener()` **移交进容器**，之后容器自己的 multicaster 接管。实测验证：spring.factories 注册的 TraceListener 从头收到尾——连 `ctx.close()` 时的 ContextClosedEvent 都收到了，说明移交成功、同一个监听器实例全程在岗。
+
+**② SPI 加载出来的"官方监听器"藏了多少私活。** 实测打印 `SpringFactoriesLoader.loadFactoryNames(ApplicationListener.class)` 的结果，除了我们自己的 TraceListener，还有 9 个 Boot 内置的，几个值得点名：
+- `LoggingApplicationListener`：在 EnvironmentPrepared 时初始化日志系统——这就是为什么 `run()` 之前你自己的 log 语句可能没有按 application.properties 的配置输出；
+- `EnvironmentPostProcessorApplicationListener`：EnvironmentPrepared 时回调所有 `EnvironmentPostProcessor` SPI——**想在配置文件加载后、容器创建前改 Environment（比如接配置中心），标准姿势是实现它**，而不是 Initializer；
+- `BackgroundPreinitializer`：收到 StartingEvent 就**开后台线程**预热 Jackson、Validation、Charset、转换服务等重初始化组件，把耗时藏进并行——Boot 启动快的手段之一；
+- `DelegatingApplicationListener`：允许用 `context.listener.classes` 属性声明监听器。
+
+**③ ApplicationContextInitializer：卡在"容器已创建、refresh 未开始"的窗口期。** 实测时序里它跑在 ContextInitializedEvent 之前一刻，此时能拿到的是空容器（实测 beanDefs=5——只有 Boot 自己注册的几个基础设施 BD，你的 @Configuration 还没加载）。能力边界很清晰：**可以** 给容器 Environment 塞 PropertySource、`addBeanFactoryPostProcessor`、注册 Singleton、设置 active profile；**不能** 读容器里已有的业务 Bean（一个都还没实例化）。典型用途：把配置中心的远端配置在 refresh 前灌进 Environment（这样后续所有 @Value/@ConfigurationProperties 都能绑到）；或者做容器级的动态开关。注意它也支持 Ordered 排序，实测通过 spring.factories 注册后与 `addInitializers()` 添加的会合并执行。
+
+**④ Environment 组装的完整来源。** 实测 run() 返回后打印 PropertySources（NONE 类型共 6 个，越靠前优先级越高）：
+
+```
+configurationProperties / systemProperties / systemEnvironment / random
+Config resource 'file [application.properties]' via 'optional:file:./'
+Config resource 'class path resource [application.properties]' via 'optional:classpath:/'
+```
+
+Servlet 应用还会多出 servletContextInitParams/servletConfigInitParams。`random` 就是 `RandomValuePropertySource`，支撑 `my.secret=${random.uuid}` 这类写法。
+
+```mermaid
+sequenceDiagram
+    participant U as 调用方
+    participant SA as SpringApplication
+    participant EL as EventPublishingRunListener<br/>(SPI multicaster)
+    participant Ctx as ApplicationContext
+    U->>SA: run(args)
+    SA->>EL: starting → ApplicationStartingEvent
+    SA->>SA: prepareEnvironment
+    SA->>EL: environmentPrepared → EnvironmentPreparedEvent<br/>(触发 EnvironmentPostProcessor / 日志初始化)
+    SA->>Ctx: createApplicationContext (按 WebApplicationType 选型)
+    SA->>Ctx: applyInitializers ← ApplicationContextInitializer 窗口期
+    SA->>EL: contextInitialized → ContextInitializedEvent
+    SA->>EL: prepared → ApplicationPreparedEvent (监听器此时移交进容器)
+    SA->>Ctx: refresh() ← 容器 multicaster 接管
+    Ctx->>EL: ContextRefreshedEvent
+    SA->>EL: started → ApplicationStartedEvent
+    SA->>SA: callRunners (ApplicationRunner/CommandLineRunner)
+    SA->>EL: ready → ApplicationReadyEvent
+    SA->>EL: AvailabilityChangeEvent(ACCEPTING_TRAFFIC)
+```
+
+**追问陷阱**：
+
+1. **"ApplicationRunner 和 CommandLineRunner 在哪个事件之前跑？跑失败会怎样？"** —— callRunners 在 ApplicationStartedEvent **之后**、ApplicationReadyEvent **之前**。Runner 抛异常 → `handleRunFailure` 发布 ApplicationFailedEvent 并抛 IllegalStateException，容器被 close，进程退出码非 0。追问点：Runner 里 @Autowired 的东西都已可用（容器 refresh 完了），但 K8s readiness 探针通常看 ReadyEvent 后翻转的 AvailabilityState——把重预热逻辑放 Runner 是对的，放 @PostConstruct 会拖慢 ContextRefreshed 前的所有事。
+2. **"@EventListener 里再 publishEvent 会死循环吗？事件是同步的吗？"** —— Boot 默认 `SimpleApplicationEventMulticaster` **没配 taskExecutor**，全程同步、发布线程即执行线程（实测时间线所有事件同在 main 线程毫秒级串行）。监听器 A 发的事件会立即递归派发，A↔B 互发就是无限递归直到 StackOverflowError；防御手段是 @Async + 独立线程池，或在监听器里判断事件来源。
+3. **"EnvironmentPreparedEvent 里能不能拿到 ApplicationContext？"** —— 不能，此时容器还没 create。想在此阶段做事只能操作 Environment；这也是它和 ContextInitializedEvent 的本质分界。
+
+**实测代码位置**：本机 `/root/.hermes/cache/scratch/iq_20270102/lab/exp1`（javac + java 直跑，classpath 为 /root/spring-libs 的 13 个 jar），输出见上文时间线，均真实执行。
+
+---
